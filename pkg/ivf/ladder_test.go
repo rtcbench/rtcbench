@@ -92,6 +92,42 @@ func TestLadderOperatingPoints(t *testing.T) {
 	}
 }
 
+func TestEmptyLadderIsAnError(t *testing.T) {
+	if _, err := LoadLadder("unused.ivf", t.TempDir()); err == nil || !strings.Contains(err.Error(), "no encodings") {
+		t.Fatalf("empty ladder: %v", err)
+	}
+}
+
+func TestLadderKeepsSpatialIndices(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "layers.ivf")
+	base := []byte{0x82, 0x49, 0x83, 0x42, 0, 0, 0, 0, 0}
+	top := []byte{0x82, 0x49, 0x83, 0x42, 0, 0, 0x10, 0, 0x10}
+	writeTestIVF(t, path, [][]byte{BuildSuperframe([][]byte{base, {0x86}, top})})
+	var l Ladder
+	if err := l.add(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.encodings[0].widths; !slices.Equal(got, []uint16{1, 0, 2}) {
+		t.Fatalf("spatial widths shifted: %v", got)
+	}
+}
+
+func TestOvershootUsesRecordingSharesForEachTemporalLayout(t *testing.T) {
+	l, _ := testLadder(t, 64, 32)
+	for n, layouts := range l.encodings[0].shares {
+		shares := layouts[0]
+		var o overshoot
+		o.configure(shares)
+		for i := range 100 {
+			tid := TemporalLayerID(i, n+1)
+			o.add(time.Unix(0, int64(i)*40_000_000), 1, tid, 5000, 1_000_000, 40*time.Millisecond)
+		}
+		if factor := o.factor(1); math.Abs(factor-1) > 1e-9 {
+			t.Fatalf("T%d constant-size recording overshoot=%v shares=%+v", n+1, factor, shares)
+		}
+	}
+}
+
 // Encodings of the video scaled to another size form a resolution family of their own, with
 // its own start rates and operating points; the quality scaler moves between neighbours.
 func TestLadderResolutionFamilies(t *testing.T) {
@@ -271,6 +307,7 @@ func TestOvershootFollowsEncoderBitrateAdjuster(t *testing.T) {
 	// layers 0, 1 and 2, which come in the order 0, 2, 1, 2.
 	sizes := map[uint8]int{0: 10_000, 1: 5_000, 2: 2_500}
 	run := func(o *overshoot, from, pictures int, scale func(picture int) float64) time.Time {
+		o.configure(temporalShares{rate: [3]float64{.5, .25, .25}, frames: [3]float64{.25, .25, .5}})
 		start := time.Unix(0, 0)
 		for i := from; i < from+pictures; i++ {
 			tid := TemporalLayerID(i, 3)

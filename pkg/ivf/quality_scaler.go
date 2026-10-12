@@ -151,6 +151,8 @@ func (d *frameDropper) picture(targetBps float64, bits int, dur time.Duration) b
 			} else {
 				d.count = d.decimation
 			}
+		} else {
+			d.count = 0
 		}
 	}
 	d.bitsOff += targetBps * dur.Seconds()

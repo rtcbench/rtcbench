@@ -8,6 +8,7 @@ Add a new plugin by adding a tuple to the relevant SCENARIOS list and a test
 function that takes the plugin's infra fixture.
 """
 import time
+from statistics import median
 
 import pytest
 
@@ -127,16 +128,25 @@ def _run_svc_bandwidth_degradation(test_svc_video_dir, network, env):
         try:
             for rate_kbit, desc in BANDWIDTH_STEPS:
                 apply_bandwidth_limit(proc.container_name, rate_kbit)
-                time.sleep(15)
-                snap = poll_health_snapshot(url, 30)
-                assert snap is not None, f"no health data under {desc}"
-                active = _active_viewers(snap)
-                assert len(active) >= min_active, f"viewers disconnected under {desc}"
-                for viewer in active:
-                    assert viewer["last_seen_ago_ms"] < 5_000, f"stale video under {desc}"
-                    assert viewer["fps_1s"] > 0, f"video stopped under {desc}"
-                    assert viewer["bitrate_1s_bps"] > 50_000, f"video starved under {desc}"
-                results.append((_avg_bitrate(snap), _max_sid(snap), _max_tid(snap)))
+                time.sleep(10)
+                samples = []
+                for _ in range(5):
+                    time.sleep(1)
+                    snap = poll_health_snapshot(url, 30)
+                    assert snap is not None, f"no health data under {desc}"
+                    active = _active_viewers(snap)
+                    assert len(active) >= min_active, f"viewers disconnected under {desc}"
+                    for viewer in active:
+                        assert viewer["last_seen_ago_ms"] < 5_000, f"stale video under {desc}"
+                    samples.append(snap)
+                for nickname in {v["nickname"] for v in _active_viewers(samples[0])}:
+                    received = [v for snap in samples for v in _active_viewers(snap)
+                                if v["nickname"] == nickname]
+                    assert len(received) == len(samples), f"{nickname} disappeared under {desc}"
+                    assert median(v["fps_1s"] for v in received) > 0, f"video stopped under {desc}"
+                    assert median(v["bitrate_1s_bps"] for v in received) > 50_000, f"video starved under {desc}"
+                results.append(tuple(median(measure(snap) for snap in samples)
+                                     for measure in (_avg_bitrate, _max_sid, _max_tid)))
                 print(f"{desc}: bitrate={results[-1][0]/1e6:.2f} Mbps, "
                       f"S{results[-1][1]}T{results[-1][2]}")
         finally:

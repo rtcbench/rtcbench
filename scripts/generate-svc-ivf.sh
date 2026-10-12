@@ -26,10 +26,12 @@ FPS="${3:-30}"
 BITRATE="${4:-3500}"
 LADDER="${5:-}"
 ENCODER="${VP9_SVC_ENCODER:-vp9_spatial_svc_encoder}"
+JOBS="${SVC_ENCODER_JOBS:-4}"
+[[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo "SVC_ENCODER_JOBS must be positive" >&2; exit 1; }
 (( BITRATE > 1000 )) || { echo "bitrate_kbps must exceed the lower layers' 1000 kbps" >&2; exit 1; }
 TOP=$((BITRATE - 1000))
 
-if [ -f "$IVF" ] && { [ -z "$LADDER" ] || [ -d "$LADDER" ]; }; then
+if [ -f "$IVF" ] && { [ -z "$LADDER" ] || [ -f "$LADDER/.complete" ]; }; then
     echo "exists: $IVF ($(du -h "$IVF" | cut -f1))"
     exit 0
 fi
@@ -45,8 +47,18 @@ done
 
 mkdir -p "$(dirname "$IVF")"
 
-Y4M="$(mktemp)"
-trap 'rm -f "$Y4M"' EXIT
+work="$(mktemp -d "$(dirname "$IVF")/.svc-XXXXXX")"
+ladder_work=""
+pids=()
+cleanup() {
+    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+    rm -rf "$work"
+    [ -z "$ladder_work" ] || rm -rf "$ladder_work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+Y4M="$work/source.y4m"
 
 echo "Converting $MP4 → Y4M..."
 ffmpeg -i "$MP4" -an -vf scale=1920:1080 -r "$FPS" -pix_fmt yuv420p -f yuv4mpegpipe "$Y4M" -y -loglevel warning
@@ -54,7 +66,7 @@ ffmpeg -i "$MP4" -an -vf scale=1920:1080 -r "$FPS" -pix_fmt yuv420p -f yuv4mpegp
 if [ ! -f "$IVF" ]; then
     echo "Encoding VP9 SVC (3 spatial × 3 temporal layers, $BITRATE kbps, $FPS fps)..."
     # The example defaults to 3600 frames; allow it to reach the input's EOF.
-    "$ENCODER" "$Y4M" -o "$IVF" \
+    "$ENCODER" "$Y4M" -o "$work/recording.ivf" \
         --frames=4294967295 \
         --target-bitrate="$BITRATE" \
         --min-q=2,2,2 --max-q=52,52,52 \
@@ -64,11 +76,14 @@ if [ ! -f "$IVF" ]; then
         --scale-factors=1/4,1/2,1/1 --inter-layer-pred=0 \
         --kf-dist=32 --speed=8 --threads=2 \
         -w 1920 -h 1080 --timebase="1/$FPS"
+    mv "$work/recording.ivf" "$IVF"
     echo "Created: $IVF ($(du -h "$IVF" | cut -f1))"
 fi
 
 [ -n "$LADDER" ] || exit 0
-mkdir -p "$LADDER"
+mkdir -p "$(dirname "$LADDER")"
+ladder_work="$(mktemp -d "$(dirname "$LADDER")/.ladder-XXXXXX")"
+mkdir "$ladder_work/output"
 name="$(basename "$IVF" .ivf)"
 pids=()
 # encode_rows <y4m> <width> <height> <name suffix> reads rows of total_kbps and the spatial layer
@@ -87,7 +102,7 @@ encode_rows() {
             sum=$((sum + s2))
         fi
         # libvpx will not start when the layer rates add up to more than the target.
-        "$ENCODER" "$y4m" -o "$LADDER/$name$suffix-$total.ivf" \
+        "$ENCODER" "$y4m" -o "$ladder_work/output/$name$suffix-$total.ivf" \
             --frames=4294967295 \
             --target-bitrate="$sum" \
             --min-q="$q" --max-q="$qmax" \
@@ -98,6 +113,10 @@ encode_rows() {
             --kf-dist=32 --speed=8 --threads=2 \
             -w "$w" -h "$h" --timebase="1/$FPS" > /dev/null &
         pids+=($!)
+        if (( ${#pids[@]} >= JOBS )); then
+            wait "${pids[0]}"
+            pids=("${pids[@]:1}")
+        fi
     done
 }
 encode_rows "$Y4M" 1920 1080 "" <<'RATES'
@@ -122,8 +141,7 @@ encode_rows "$Y4M" 1920 1080 "" <<'RATES'
 2650 257 879 1514
 2860 257 879 1724
 RATES
-Y4M720="$(mktemp)"
-trap 'rm -f "$Y4M" "$Y4M720"' EXIT
+Y4M720="$work/source720.y4m"
 ffmpeg -i "$Y4M" -vf scale=1280:720 -pix_fmt yuv420p -f yuv4mpegpipe "$Y4M720" -y -loglevel warning
 encode_rows "$Y4M720" 1280 720 "-720p" <<'RATES'
 300 106 194 -
@@ -150,4 +168,8 @@ RATES
 for pid in "${pids[@]}"; do
     wait "$pid"
 done
+pids=()
+touch "$ladder_work/output/.complete"
+if [ -e "$LADDER" ]; then mv "$LADDER" "$ladder_work/previous"; fi
+mv "$ladder_work/output" "$LADDER"
 echo "Created ladder: $LADDER ($(ls "$LADDER" | wc -l) encodings)"

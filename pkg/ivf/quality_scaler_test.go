@@ -103,3 +103,18 @@ func TestFrameDropperFollowsLibvpx(t *testing.T) {
 		}
 	}
 }
+
+func TestFrameDropperClearsDecimationOnRecovery(t *testing.T) {
+	d := frameDropper{bitsOff: 100, started: true}
+	if d.picture(1000, 0, time.Millisecond) || d.count != 1 {
+		t.Fatal("first low-buffer picture should be sent")
+	}
+	d.bitsOff = 500
+	if d.picture(1000, 0, time.Millisecond) || d.count != 0 {
+		t.Fatal("recovery retained a pending drop")
+	}
+	d.bitsOff = 100
+	if d.picture(1000, 0, time.Millisecond) {
+		t.Fatal("new low-buffer period inherited an old drop")
+	}
+}
