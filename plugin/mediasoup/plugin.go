@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 	"github.com/rtcbench/rtcbench"
+	"github.com/rtcbench/rtcbench/pkg/gcc"
 	"github.com/rtcbench/rtcbench/pkg/ivf"
 	"github.com/rtcbench/rtcbench/pkg/log"
 	"github.com/rtcbench/rtcbench/pkg/pionutil"
@@ -159,6 +161,8 @@ func pionProfileFromCore(c *rtcbench.ImpairmentProfile) *pionutil.ImpairmentProf
 	return &pionutil.ImpairmentProfile{
 		Name:         c.Name,
 		BandwidthBps: c.BandwidthBps,
+		BurstBytes:   c.BurstBytes,
+		QueueLatency: c.QueueLatency,
 		BaseLatency:  c.BaseLatency,
 		JitterStddev: c.JitterStddev,
 		LossPercent:  c.LossPercent,
@@ -175,6 +179,7 @@ type participant struct {
 	log              *log.Logger
 	protoo           *ms.Protoo
 	pc               *webrtc.PeerConnection
+	recvPC           *webrtc.PeerConnection
 	startPublishLoop func() context.CancelFunc
 	publishCancel    context.CancelFunc
 	rttCancel        context.CancelFunc
@@ -195,22 +200,27 @@ func (p *participant) JoinRoom(ctx context.Context, req *rtcbench.JoinRequest) e
 	var (
 		protoo           *ms.Protoo
 		pc               *webrtc.PeerConnection
+		recvPC           *webrtc.PeerConnection
 		startPublishLoop func() context.CancelFunc
 		rttCancel        context.CancelFunc
 		err              error
 	)
 	switch p.role {
 	case rtcbench.Sender:
-		protoo, pc, startPublishLoop, err = p.plugin.joinSender(ctx, p.log, req.RoomID, p.userID, p.impairment)
-	case rtcbench.Viewer:
+		protoo, pc, startPublishLoop, err = p.plugin.joinSender(ctx, p.log, req.RoomID, p.userID, p.impairment, nil)
+	case rtcbench.Viewer, rtcbench.Both:
 		protoo, pc, err = p.plugin.joinViewer(ctx, p.log, req.RoomID, p.userID, p.impairment)
+		recvPC = pc
+		if err == nil && p.role == rtcbench.Both {
+			protoo, pc, startPublishLoop, err = p.plugin.joinSender(ctx, p.log, req.RoomID, p.userID, p.impairment, protoo)
+		}
 		if err == nil && p.plugin.observeReceiverRTT != nil {
 			rttCtx, cancel := context.WithCancel(context.Background())
 			rttCancel = cancel
 			go pionutil.PollPeerConnectionRTT(
 				rttCtx,
 				2*time.Second,
-				func() *webrtc.PeerConnection { return pc },
+				func() *webrtc.PeerConnection { return recvPC },
 				func(rtt time.Duration) { p.plugin.observeReceiverRTT(p.userID, rtt) },
 			)
 		}
@@ -218,6 +228,9 @@ func (p *participant) JoinRoom(ctx context.Context, req *rtcbench.JoinRequest) e
 		return rtcbench.ErrUnsupportedRole
 	}
 	if err != nil {
+		if recvPC != nil {
+			_ = recvPC.Close()
+		}
 		if rttCancel != nil {
 			rttCancel()
 		}
@@ -227,6 +240,7 @@ func (p *participant) JoinRoom(ctx context.Context, req *rtcbench.JoinRequest) e
 	p.mu.Lock()
 	p.protoo = protoo
 	p.pc = pc
+	p.recvPC = recvPC
 	p.startPublishLoop = startPublishLoop
 	p.rttCancel = rttCancel
 	p.mu.Unlock()
@@ -241,10 +255,12 @@ func (p *participant) Close() error {
 	p.mu.Lock()
 	protoo := p.protoo
 	pc := p.pc
+	recvPC := p.recvPC
 	publishCancel := p.publishCancel
 	rttCancel := p.rttCancel
 	p.protoo = nil
 	p.pc = nil
+	p.recvPC = nil
 	p.startPublishLoop = nil
 	p.publishCancel = nil
 	p.rttCancel = nil
@@ -259,6 +275,9 @@ func (p *participant) Close() error {
 	if protoo != nil {
 		protoo.Close()
 	}
+	if recvPC != nil && recvPC != pc {
+		_ = recvPC.Close()
+	}
 	if pc != nil {
 		return pc.Close()
 	}
@@ -268,7 +287,7 @@ func (p *participant) Close() error {
 func (p *participant) PublishVideo(ctx context.Context, req *rtcbench.PublishVideoRequest) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.role != rtcbench.Sender {
+	if p.role != rtcbench.Sender && p.role != rtcbench.Both {
 		return rtcbench.ErrUnsupportedCapability
 	}
 	if p.protoo == nil || p.pc == nil {
@@ -287,7 +306,7 @@ func (p *participant) PublishVideo(ctx context.Context, req *rtcbench.PublishVid
 func (p *participant) UnpublishVideo(ctx context.Context, req *rtcbench.UnpublishVideoRequest) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.role != rtcbench.Sender {
+	if p.role != rtcbench.Sender && p.role != rtcbench.Both {
 		return rtcbench.ErrUnsupportedCapability
 	}
 	if p.publishCancel == nil {
@@ -302,18 +321,23 @@ func (p *participant) UnpublishVideo(ctx context.Context, req *rtcbench.Unpublis
 // sender
 // ---------------------------------------------------------------------------
 
-func (p *Plugin) joinSender(ctx context.Context, l *log.Logger, roomID, userID string, impairment *pionutil.ImpairmentBinding) (*ms.Protoo, *webrtc.PeerConnection, func() context.CancelFunc, error) {
+func (p *Plugin) joinSender(ctx context.Context, l *log.Logger, roomID, userID string, impairment *pionutil.ImpairmentBinding, protoo *ms.Protoo) (*ms.Protoo, *webrtc.PeerConnection, func() context.CancelFunc, error) {
 	if p.cameras == nil {
+		if protoo != nil {
+			protoo.Close()
+		}
 		return nil, nil, nil, fmt.Errorf("%w: no IVF files configured for sender", rtcbench.ErrCannotJoinRoom)
 	}
 
-	// 1. Connect protoo.
-	url := fmt.Sprintf("%s/?roomId=%s&peerId=%s", p.serverURL, roomID, userID)
-	protoo, err := ms.NewProtoo(ctx, url, l, nil, nil)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("%w: protoo: %v", rtcbench.ErrCannotJoinRoom, err)
+	joining := protoo == nil
+	var err error
+	if joining {
+		url := fmt.Sprintf("%s/?roomId=%s&peerId=%s", p.serverURL, roomID, userID)
+		protoo, err = ms.NewProtoo(ctx, url, l, nil, nil)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("%w: protoo: %v", rtcbench.ErrCannotJoinRoom, err)
+		}
 	}
-	l.Infof("protoo connected")
 
 	// 2. Get router RTP capabilities.
 	capsData, err := protoo.Request("getRouterRtpCapabilities", nil)
@@ -343,21 +367,33 @@ func (p *Plugin) joinSender(ctx context.Context, l *log.Logger, roomID, userID s
 	}
 	l.Infof("send transport created: %s", transport.ID)
 
-	// 4. Join room.
-	_, err = protoo.Request("join", map[string]any{
-		"displayName":     userID,
-		"rtpCapabilities": caps,
-		"device":          map[string]any{"name": "RTCBench", "flag": "go"},
-	})
-	if err != nil {
-		protoo.Close()
-		return nil, nil, nil, fmt.Errorf("%w: join: %v", rtcbench.ErrCannotJoinRoom, err)
+	if joining {
+		_, err = protoo.Request("join", map[string]any{
+			"displayName":     userID,
+			"rtpCapabilities": caps,
+			"device":          map[string]any{"name": "RTCBench", "flag": "go"},
+		})
+		if err != nil {
+			protoo.Close()
+			return nil, nil, nil, fmt.Errorf("%w: join: %v", rtcbench.ErrCannotJoinRoom, err)
+		}
+		l.Infof("joined room %s", roomID)
 	}
-	l.Infof("joined room %s", roomID)
 
 	// 5. Create pion PeerConnection with VP9 send track.
-	const initialBitrateBps = 3_500_000
-	svc := ivf.ResolveSVC(p.cameras.Paths(), p.svcConfig.Mode, p.svcConfig.SpatialLayers, p.svcConfig.TemporalLayers, initialBitrateBps)
+	svc := ivf.ResolveSVC(p.cameras.Paths(), p.svcConfig.Mode, p.svcConfig.SpatialLayers, p.svcConfig.TemporalLayers, ivf.DefaultSVCTargetBitrateBps)
+	keyframeRequested := &atomic.Bool{}
+	svc.Config.KeyframeRequested = keyframeRequested
+	padding := &gcc.Padding{}
+	if svc.Enabled {
+		if err := ivf.UseLadder(&svc.Config, p.cameras.Paths(), p.svcConfig.Ladder); err != nil {
+			protoo.Close()
+			return nil, nil, nil, fmt.Errorf("%w: %v", rtcbench.ErrCannotJoinRoom, err)
+		}
+		svc.Config.SendCounts = padding.SendCounts
+	}
+	svc.Config.PaddingBitrateBps = ivf.PadUpToBitrate(svc.Config)
+	svc.Config.Pad = padding.Pad
 
 	var (
 		pc        *webrtc.PeerConnection
@@ -368,7 +404,7 @@ func (p *Plugin) joinSender(ctx context.Context, l *log.Logger, roomID, userID s
 	if svc.Enabled {
 		var rtpTrack *webrtc.TrackLocalStaticRTP
 		var getBitrate func() int
-		pc, rtpTrack, getBitrate, offerSDP, err = ms.StartSendPC(l, p.clientIP, p.vp9PT, initialBitrateBps, impairment)
+		pc, rtpTrack, getBitrate, offerSDP, err = ms.StartSendPC(l, p.clientIP, p.vp9PT, svc.Config.TargetBitrateBps, impairment, keyframeRequested, padding)
 		if err != nil {
 			protoo.Close()
 			return nil, nil, nil, fmt.Errorf("%w: pion send: %v", rtcbench.ErrCannotJoinRoom, err)
@@ -381,14 +417,14 @@ func (p *Plugin) joinSender(ctx context.Context, l *log.Logger, roomID, userID s
 		}
 	} else {
 		var sampleTrack *webrtc.TrackLocalStaticSample
-		pc, sampleTrack, offerSDP, err = ms.StartSendPCSimple(l, p.clientIP, p.vp9PT, impairment)
+		pc, sampleTrack, offerSDP, err = ms.StartSendPCSimple(l, p.clientIP, p.vp9PT, impairment, keyframeRequested)
 		if err != nil {
 			protoo.Close()
 			return nil, nil, nil, fmt.Errorf("%w: pion send: %v", rtcbench.ErrCannotJoinRoom, err)
 		}
 		startLoop = func() context.CancelFunc {
 			loopCtx, cancel := context.WithCancel(context.Background())
-			go ivf.LoopIntoTrackUntil(loopCtx, l, sampleTrack, p.cameras.NewSource())
+			go ivf.LoopIntoTrackUntil(loopCtx, l, sampleTrack, p.cameras.NewSource(), keyframeRequested)
 			return cancel
 		}
 	}

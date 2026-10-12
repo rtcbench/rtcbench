@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync/atomic"
 
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
@@ -55,8 +56,6 @@ func parseLocalVideoMSID(sdp string) (primarySSRC, msid string) {
 	return primarySSRC, msid
 }
 
-const initialBitrateBps = 3_500_000
-
 func (c *Client) startPion(state *model.ConnectionState, impairment *pionutil.ImpairmentBinding) (*webrtc.PeerConnection, func() context.CancelFunc, error) {
 	state.Log.Infof("[startPion] initializing pion PeerConnection...")
 
@@ -65,18 +64,28 @@ func (c *Client) startPion(state *model.ConnectionState, impairment *pionutil.Im
 	var svcCfg ivfpkg.SVCConfig
 	var getTargetBitrate func() int
 	var apiOpts []pionutil.Option
+	keyframeRequested := &atomic.Bool{}
 	if state.Sender {
-		svc := ivfpkg.ResolveSVC(state.CameraPaths, c.svcConfig.Mode, c.svcConfig.SpatialLayers, c.svcConfig.TemporalLayers, initialBitrateBps)
+		apiOpts = append(apiOpts, pionutil.WithKeyframeRequested(keyframeRequested))
+		svc := ivfpkg.ResolveSVC(state.CameraPaths, c.svcConfig.Mode, c.svcConfig.SpatialLayers, c.svcConfig.TemporalLayers, ivfpkg.DefaultSVCTargetBitrateBps)
 		useSVC = svc.Enabled
 		svcCfg = svc.Config
+		svcCfg.KeyframeRequested = keyframeRequested
 		if useSVC {
-			factories, getBitrate, err := gcc.SenderFactories(initialBitrateBps)
+			padding := &gcc.Padding{}
+			if err := ivfpkg.UseLadder(&svcCfg, state.CameraPaths, c.svcConfig.Ladder); err != nil {
+				return nil, nil, err
+			}
+			svcCfg.SendCounts = padding.SendCounts
+			svcCfg.PaddingBitrateBps = ivfpkg.PadUpToBitrate(svcCfg)
+			svcCfg.Pad = padding.Pad
+			factories, getBitrate, err := gcc.SenderFactories(svcCfg.TargetBitrateBps, gcc.MaxBitrateFor(svcCfg.TargetBitrateBps), padding)
 			if err != nil {
 				return nil, nil, fmt.Errorf("build interceptors: %w", err)
 			}
 			getTargetBitrate = getBitrate
 			apiOpts = append(apiOpts,
-				pionutil.WithAPIOption(webrtc.WithInterceptorRegistry(gcc.BuildRegistry(factories))),
+				pionutil.WithInterceptors(factories),
 			)
 		}
 	}
@@ -116,17 +125,21 @@ func (c *Client) startPion(state *model.ConnectionState, impairment *pionutil.Im
 			if err != nil {
 				return nil, nil, fmt.Errorf("NewTrackLocalStaticRTP failed: %w", err)
 			}
-			if _, err := pc.AddTrack(svcTrack); err != nil {
+			sender, err := pc.AddTrack(svcTrack)
+			if err != nil {
 				return nil, nil, fmt.Errorf("AddTrack failed: %w", err)
 			}
+			go pionutil.ReadSenderRTCP(sender)
 		} else {
 			sampleTrack, err = pionutil.NewVP9SampleTrack(state.Nickname)
 			if err != nil {
 				return nil, nil, fmt.Errorf("NewTrackLocalStaticSample failed: %w", err)
 			}
-			if _, err := pc.AddTrack(sampleTrack); err != nil {
+			sender, err := pc.AddTrack(sampleTrack)
+			if err != nil {
 				return nil, nil, fmt.Errorf("AddTrack failed: %w", err)
 			}
+			go pionutil.ReadSenderRTCP(sender)
 		}
 		state.Log.Infof("[startPion] sender mode: frame source ready (svc=%v)", useSVC)
 	} else {
@@ -203,7 +216,7 @@ func (c *Client) startPion(state *model.ConnectionState, impairment *pionutil.Im
 		} else if sampleTrack != nil {
 			startPublishLoop = func() context.CancelFunc {
 				loopCtx, cancel := context.WithCancel(context.Background())
-				go ivfpkg.LoopIntoTrackUntil(loopCtx, state.Log, sampleTrack, state.FrameSource)
+				go ivfpkg.LoopIntoTrackUntil(loopCtx, state.Log, sampleTrack, state.FrameSource, keyframeRequested)
 				return cancel
 			}
 		}
@@ -231,6 +244,13 @@ func (c *Client) startPion(state *model.ConnectionState, impairment *pionutil.Im
 	state.Log.Infof("[startPion] pion PeerConnection ready with SDP answer generated.")
 
 	pc.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+		if !strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeVP9) {
+			for {
+				if _, _, err := track.ReadRTP(); err != nil {
+					return
+				}
+			}
+		}
 		state.Log.Infof("[pion] OnTrack: %s %s PT=%d", track.Kind(), track.Codec().MimeType, track.PayloadType())
 		ssrc := track.SSRC()
 		c.pipeline.ViewerManager.HandleTrack(track, receiver, c.pipeline.Publisher, viewer.TrackHandlerOpts{

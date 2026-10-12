@@ -3,18 +3,22 @@ package livekit
 import (
 	"context"
 	"fmt"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	lkproto "github.com/livekit/protocol/livekit"
 	lksdk "github.com/livekit/server-sdk-go/v2"
+	"github.com/pion/interceptor"
 	"github.com/pion/webrtc/v4"
 	"github.com/rtcbench/rtcbench"
+	"github.com/rtcbench/rtcbench/pkg/gcc"
 	"github.com/rtcbench/rtcbench/pkg/ivf"
 	"github.com/rtcbench/rtcbench/pkg/log"
 	"github.com/rtcbench/rtcbench/pkg/pionutil"
 	"github.com/rtcbench/rtcbench/pkg/viewer"
+	"github.com/rtcbench/rtcbench/pkg/vp9"
 	"github.com/rtcbench/rtcbench/plugin/livekit/deployment"
 	lkinternal "github.com/rtcbench/rtcbench/plugin/livekit/internal"
 )
@@ -34,6 +38,7 @@ type Plugin struct {
 	wsURL              string
 	apiKey             string
 	apiSecret          string
+	clientIP           string
 	cameras            *ivf.Cameras
 	svcConfig          rtcbench.SVCCameraConfig
 	log                *log.Logger
@@ -61,6 +66,7 @@ func (p *Plugin) Setup(ctx context.Context, e rtcbench.PluginEnv) error {
 	p.wsURL = cfg[cfgWSURL].(string)
 	p.apiKey = cfg[cfgAPIKey].(string)
 	p.apiSecret = cfg[cfgAPISecret].(string)
+	p.clientIP = e.Config().Spec.Network.ClientIP
 	if ms, ok := cfg[cfgMaxSubscriptions]; ok {
 		switch v := ms.(type) {
 		case int:
@@ -129,6 +135,8 @@ func pionProfileFromCore(c *rtcbench.ImpairmentProfile) *pionutil.ImpairmentProf
 	return &pionutil.ImpairmentProfile{
 		Name:         c.Name,
 		BandwidthBps: c.BandwidthBps,
+		BurstBytes:   c.BurstBytes,
+		QueueLatency: c.QueueLatency,
 		BaseLatency:  c.BaseLatency,
 		JitterStddev: c.JitterStddev,
 		LossPercent:  c.LossPercent,
@@ -148,6 +156,9 @@ type participant struct {
 	publishedTrackID string
 	publishCancel    context.CancelFunc
 	rttCancel        context.CancelFunc
+
+	keyframeRequested atomic.Bool
+	padding           gcc.Padding
 }
 
 func (p *participant) JoinRoom(ctx context.Context, req *rtcbench.JoinRequest) error {
@@ -170,11 +181,11 @@ func (p *participant) JoinRoom(ctx context.Context, req *rtcbench.JoinRequest) e
 	)
 	switch p.role {
 	case rtcbench.Sender:
-		room, getTargetBitrate, err = p.plugin.connectSenderRoom(ctx, p.log, req.RoomID, p.userID, p.impairment)
+		room, getTargetBitrate, err = p.plugin.connectSenderRoom(ctx, p.log, req.RoomID, p.userID, p.impairment, &p.keyframeRequested, &p.padding)
 	case rtcbench.Viewer:
 		room, err = p.plugin.joinViewer(ctx, p.log, req.RoomID, p.userID, p.impairment)
 	case rtcbench.Both:
-		room, getTargetBitrate, err = p.plugin.connectBothRoom(ctx, p.log, req.RoomID, p.userID, p.impairment)
+		room, getTargetBitrate, err = p.plugin.connectBothRoom(ctx, p.log, req.RoomID, p.userID, p.impairment, &p.keyframeRequested, &p.padding)
 	default:
 		return rtcbench.ErrUnsupportedRole
 	}
@@ -250,7 +261,7 @@ func (p *participant) PublishVideo(ctx context.Context, req *rtcbench.PublishVid
 	getTargetBitrate := p.getTargetBitrate
 	p.mu.Unlock()
 
-	trackID, cancel, err := p.plugin.publishVideo(ctx, p.log, room, getTargetBitrate)
+	trackID, cancel, err := p.plugin.publishVideo(ctx, p.log, room, getTargetBitrate, &p.keyframeRequested, &p.padding)
 	if err != nil {
 		if cancel != nil {
 			cancel()
@@ -294,15 +305,12 @@ func (p *participant) UnpublishVideo(ctx context.Context, req *rtcbench.Unpublis
 	return room.LocalParticipant.UnpublishTrack(trackID)
 }
 
-func (p *Plugin) connectSenderRoom(ctx context.Context, l *log.Logger, roomID, userID string, impairment *pionutil.ImpairmentBinding) (*lksdk.Room, func() int, error) {
+func (p *Plugin) connectSenderRoom(ctx context.Context, l *log.Logger, roomID, userID string, impairment *pionutil.ImpairmentBinding, keyframeRequested *atomic.Bool, padding *gcc.Padding) (*lksdk.Room, func() int, error) {
 	// Resolve SVC before connecting so we know whether to add GCC interceptors.
-	// When SVC is off (e.g. during benchmarks) we skip GCC entirely — no TWCC
-	// header injection, no bandwidth estimation, no adaptive bitrate overhead.
-	const initialBitrateBps = 1_200_000
-	svc := ivf.ResolveSVC(p.cameras.Paths(), p.svcConfig.Mode, p.svcConfig.SpatialLayers, p.svcConfig.TemporalLayers, initialBitrateBps)
+	svc := ivf.ResolveSVC(p.cameras.Paths(), p.svcConfig.Mode, p.svcConfig.SpatialLayers, p.svcConfig.TemporalLayers, ivf.DefaultSVCTargetBitrateBps)
 
 	connectOpts := []lksdk.ConnectOption{lksdk.WithAutoSubscribe(false)}
-	if opt, err := impairmentConnectOption(impairment); err != nil {
+	if opt, err := p.networkOption(impairment); err != nil {
 		return nil, nil, fmt.Errorf("%w: build impairment net: %v", rtcbench.ErrCannotJoinRoom, err)
 	} else if opt != nil {
 		connectOpts = append(connectOpts, opt)
@@ -311,13 +319,24 @@ func (p *Plugin) connectSenderRoom(ctx context.Context, l *log.Logger, roomID, u
 
 	if svc.Enabled {
 		// Build interceptor chain: SDK defaults + GCC bandwidth estimation.
-		// 1.2 Mbps matches the target total for 3-layer SVC (S0=150K+S1=350K+S2=700K).
-		interceptors, getBitrate, err := lkinternal.SenderInterceptors(initialBitrateBps)
+		interceptors, getBitrate, err := lkinternal.SenderInterceptors(svc.Config.TargetBitrateBps, gcc.MaxBitrateFor(svc.Config.TargetBitrateBps), padding)
 		if err != nil {
 			return nil, nil, fmt.Errorf("%w: build interceptors: %v", rtcbench.ErrCannotJoinRoom, err)
 		}
 		getTargetBitrate = getBitrate
-		connectOpts = append(connectOpts, lksdk.WithInterceptors(interceptors))
+		if svc.Config.NumSpatialLayers == 3 && svc.Config.NumTemporalLayers == 3 {
+			// Above the estimator, so its padding copies carry the descriptor too. Offered only
+			// with it: LiveKit drops packets without one once a publisher negotiates it.
+			interceptors = append(interceptors, vp9.DependencyDescriptorFactory{Widths: svc.Config.Widths, Heights: svc.Config.Heights})
+			connectOpts = append(connectOpts, lksdk.WithDependencyDescriptor())
+		}
+		interceptors = append(interceptors, gcc.KeyframeRequestInterceptor{Requested: keyframeRequested})
+		connectOpts = append(connectOpts, lksdk.WithInterceptors(interceptors), lksdk.WithIncludeDefaultInterceptors(true))
+	} else {
+		connectOpts = append(connectOpts,
+			lksdk.WithInterceptors([]interceptor.Factory{gcc.NACKRepairFactory{}, gcc.KeyframeRequestInterceptor{Requested: keyframeRequested}}),
+			lksdk.WithIncludeDefaultInterceptors(true),
+		)
 	}
 
 	room, err := lksdk.ConnectToRoom(p.wsURL, lksdk.ConnectInfo{
@@ -333,13 +352,21 @@ func (p *Plugin) connectSenderRoom(ctx context.Context, l *log.Logger, roomID, u
 	return room, getTargetBitrate, nil
 }
 
-func (p *Plugin) publishVideo(ctx context.Context, l *log.Logger, room *lksdk.Room, getTargetBitrate func() int) (string, context.CancelFunc, error) {
+func (p *Plugin) publishVideo(ctx context.Context, l *log.Logger, room *lksdk.Room, getTargetBitrate func() int, keyframeRequested *atomic.Bool, padding *gcc.Padding) (string, context.CancelFunc, error) {
 	if p.cameras == nil {
 		return "", nil, fmt.Errorf("%w: no IVF files configured for sender", rtcbench.ErrCannotJoinRoom)
 	}
 
-	const initialBitrateBps = 1_200_000
-	svc := ivf.ResolveSVC(p.cameras.Paths(), p.svcConfig.Mode, p.svcConfig.SpatialLayers, p.svcConfig.TemporalLayers, initialBitrateBps)
+	svc := ivf.ResolveSVC(p.cameras.Paths(), p.svcConfig.Mode, p.svcConfig.SpatialLayers, p.svcConfig.TemporalLayers, ivf.DefaultSVCTargetBitrateBps)
+	svc.Config.KeyframeRequested = keyframeRequested
+	if svc.Enabled {
+		if err := ivf.UseLadder(&svc.Config, p.cameras.Paths(), p.svcConfig.Ladder); err != nil {
+			return "", nil, fmt.Errorf("%w: %v", rtcbench.ErrCannotJoinRoom, err)
+		}
+		svc.Config.SendCounts = padding.SendCounts
+	}
+	svc.Config.PaddingBitrateBps = ivf.PadUpToBitrate(svc.Config)
+	svc.Config.Pad = padding.Pad
 	loopCtx, cancel := context.WithCancel(context.Background())
 
 	if svc.Enabled {
@@ -388,7 +415,7 @@ func (p *Plugin) publishVideo(ctx context.Context, l *log.Logger, room *lksdk.Ro
 			cancel()
 			return "", nil, fmt.Errorf("%w: publish track: %v", rtcbench.ErrCannotJoinRoom, err)
 		}
-		go ivf.LoopIntoTrackUntil(loopCtx, l, sampleTrack, p.cameras.NewSource())
+		go ivf.LoopIntoTrackUntil(loopCtx, l, sampleTrack, p.cameras.NewSource(), keyframeRequested)
 		return publication.SID(), cancel, nil
 	}
 }
@@ -403,20 +430,15 @@ func buildSVCLayers(cfg ivf.SVCConfig) []*lkproto.VideoLayer {
 		lkproto.VideoQuality_MEDIUM,
 		lkproto.VideoQuality_HIGH,
 	}
-	// Spatial bitrate fractions (same as layerBitrateThreshold: 6%, 23%, 71%)
-	spatialFrac := []float64{0.06, 0.23, 0.71}
+	bitrates := ivf.LayerBitrates(cfg)
 	layers := make([]*lkproto.VideoLayer, cfg.NumSpatialLayers)
 	for i := range cfg.NumSpatialLayers {
 		qi := i + (3 - cfg.NumSpatialLayers) // right-align to LOW/MED/HIGH
-		var bps uint32
-		if cfg.TargetBitrateBps > 0 {
-			bps = uint32(float64(cfg.TargetBitrateBps) * spatialFrac[qi])
-		}
 		layers[i] = &lkproto.VideoLayer{
 			Quality: qualities[qi],
 			Width:   uint32(cfg.Widths[i]),
 			Height:  uint32(cfg.Heights[i]),
-			Bitrate: bps,
+			Bitrate: uint32(bitrates[i]),
 		}
 	}
 	return layers
@@ -481,7 +503,8 @@ func (p *Plugin) buildSubscribeWiring(l *log.Logger, roomID, userID string) (*lk
 
 func (p *Plugin) joinViewer(ctx context.Context, l *log.Logger, roomID, userID string, impairment *pionutil.ImpairmentBinding) (*lksdk.Room, error) {
 	cb, opts := p.buildSubscribeWiring(l, roomID, userID)
-	if opt, err := impairmentConnectOption(impairment); err != nil {
+	opts = append(opts, lksdk.WithInterceptors([]interceptor.Factory{gcc.NACKRepairFactory{}}), lksdk.WithIncludeDefaultInterceptors(true))
+	if opt, err := p.networkOption(impairment); err != nil {
 		return nil, fmt.Errorf("%w: build impairment net: %v", rtcbench.ErrCannotJoinRoom, err)
 	} else if opt != nil {
 		opts = append(opts, opt)
@@ -505,29 +528,37 @@ func (p *Plugin) joinViewer(ctx context.Context, l *log.Logger, roomID, userID s
 // and is set up to publish its own video (send side, identical to a sender).
 // The actual publish happens later via PublishVideo; here we resolve SVC and,
 // when enabled, attach the GCC interceptor chain that drives adaptive bitrate.
-func (p *Plugin) connectBothRoom(ctx context.Context, l *log.Logger, roomID, userID string, impairment *pionutil.ImpairmentBinding) (*lksdk.Room, func() int, error) {
+func (p *Plugin) connectBothRoom(ctx context.Context, l *log.Logger, roomID, userID string, impairment *pionutil.ImpairmentBinding, keyframeRequested *atomic.Bool, padding *gcc.Padding) (*lksdk.Room, func() int, error) {
 	// Receive side: auto-subscribe stays enabled (unless maxSubscriptions caps it).
 	cb, connectOpts := p.buildSubscribeWiring(l, roomID, userID)
 
-	if opt, err := impairmentConnectOption(impairment); err != nil {
+	if opt, err := p.networkOption(impairment); err != nil {
 		return nil, nil, fmt.Errorf("%w: build impairment net: %v", rtcbench.ErrCannotJoinRoom, err)
 	} else if opt != nil {
 		connectOpts = append(connectOpts, opt)
 	}
 
-	// Send side: resolve SVC and, when enabled, add the same GCC bandwidth
-	// estimation a sender uses. When SVC is off (typical for benchmarks) we add
-	// no interceptors; the publish path uses a plain sample track.
-	const initialBitrateBps = 1_200_000
-	svc := ivf.ResolveSVC(p.cameras.Paths(), p.svcConfig.Mode, p.svcConfig.SpatialLayers, p.svcConfig.TemporalLayers, initialBitrateBps)
+	svc := ivf.ResolveSVC(p.cameras.Paths(), p.svcConfig.Mode, p.svcConfig.SpatialLayers, p.svcConfig.TemporalLayers, ivf.DefaultSVCTargetBitrateBps)
 	var getTargetBitrate func() int
 	if svc.Enabled {
-		interceptors, getBitrate, err := lkinternal.SenderInterceptors(initialBitrateBps)
+		interceptors, getBitrate, err := lkinternal.SenderInterceptors(svc.Config.TargetBitrateBps, gcc.MaxBitrateFor(svc.Config.TargetBitrateBps), padding)
 		if err != nil {
 			return nil, nil, fmt.Errorf("%w: build interceptors: %v", rtcbench.ErrCannotJoinRoom, err)
 		}
 		getTargetBitrate = getBitrate
-		connectOpts = append(connectOpts, lksdk.WithInterceptors(interceptors))
+		if svc.Config.NumSpatialLayers == 3 && svc.Config.NumTemporalLayers == 3 {
+			// Above the estimator, so its padding copies carry the descriptor too. Offered only
+			// with it: LiveKit drops packets without one once a publisher negotiates it.
+			interceptors = append(interceptors, vp9.DependencyDescriptorFactory{Widths: svc.Config.Widths, Heights: svc.Config.Heights})
+			connectOpts = append(connectOpts, lksdk.WithDependencyDescriptor())
+		}
+		interceptors = append(interceptors, gcc.KeyframeRequestInterceptor{Requested: keyframeRequested})
+		connectOpts = append(connectOpts, lksdk.WithInterceptors(interceptors), lksdk.WithIncludeDefaultInterceptors(true))
+	} else {
+		connectOpts = append(connectOpts,
+			lksdk.WithInterceptors([]interceptor.Factory{gcc.NACKRepairFactory{}, gcc.KeyframeRequestInterceptor{Requested: keyframeRequested}}),
+			lksdk.WithIncludeDefaultInterceptors(true),
+		)
 	}
 
 	room, err := lksdk.ConnectToRoom(p.wsURL, lksdk.ConnectInfo{
@@ -543,9 +574,14 @@ func (p *Plugin) connectBothRoom(ctx context.Context, l *log.Logger, roomID, use
 	return room, getTargetBitrate, nil
 }
 
-func impairmentConnectOption(impairment *pionutil.ImpairmentBinding) (lksdk.ConnectOption, error) {
+func (p *Plugin) networkOption(impairment *pionutil.ImpairmentBinding) (lksdk.ConnectOption, error) {
 	if impairment == nil {
-		return nil, nil
+		if p.clientIP == "" {
+			return nil, nil
+		}
+		return lksdk.WithSettingEngineMutator(func(se *webrtc.SettingEngine) {
+			se.SetIPFilter(func(ip net.IP) bool { return ip.String() == p.clientIP })
+		}), nil
 	}
 	mutator, err := pionutil.NewSettingEngineMutator(impairment)
 	if err != nil {

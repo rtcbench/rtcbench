@@ -43,11 +43,11 @@ func TestServer_Subscriber_UpdatesState(t *testing.T) {
 	if !ok {
 		t.Fatalf("viewer v1 not found in map")
 	}
-	if vs.SmoothBitrateBps != 3_500_000 {
-		t.Fatalf("SmoothBitrateBps = %f, want 3500000", vs.SmoothBitrateBps)
+	if vs.Sample.SmoothBitrate != 3_500_000 {
+		t.Fatalf("SmoothBitrateBps = %f, want 3500000", vs.Sample.SmoothBitrate)
 	}
-	if vs.SmoothFPS != 25 {
-		t.Fatalf("SmoothFPS = %f, want 25", vs.SmoothFPS)
+	if vs.Sample.SmoothFPS != 25 {
+		t.Fatalf("SmoothFPS = %f, want 25", vs.Sample.SmoothFPS)
 	}
 	if vs.SampleCount != 1 {
 		t.Fatalf("SampleCount = %d, want 1", vs.SampleCount)
@@ -66,11 +66,11 @@ func TestServer_Subscriber_UpdatesState(t *testing.T) {
 	if vs.SampleCount != 2 {
 		t.Fatalf("SampleCount = %d, want 2", vs.SampleCount)
 	}
-	if vs.SmoothBitrateBps != 4_000_000 {
-		t.Fatalf("SmoothBitrateBps = %f, want 4000000", vs.SmoothBitrateBps)
+	if vs.Sample.SmoothBitrate != 4_000_000 {
+		t.Fatalf("SmoothBitrateBps = %f, want 4000000", vs.Sample.SmoothBitrate)
 	}
-	if vs.SmoothFPS != 30 {
-		t.Fatalf("SmoothFPS = %f, want 30", vs.SmoothFPS)
+	if vs.Sample.SmoothFPS != 30 {
+		t.Fatalf("SmoothFPS = %f, want 30", vs.Sample.SmoothFPS)
 	}
 }
 
@@ -215,6 +215,9 @@ func TestServer_handleHealth_StaleViewers(t *testing.T) {
 	if len(resp.Viewers) != 1 {
 		t.Fatalf("len(Viewers) = %d, want 1", len(resp.Viewers))
 	}
+	if resp.Viewers[0].SampleTimeUS != s.viewers["stale"].LastSeenAt.UnixMicro() {
+		t.Fatal("sample timestamp changed when reading its counters")
+	}
 	if resp.Viewers[0].LastSeenAgoMs < 60000 {
 		t.Fatalf("LastSeenAgoMs = %d, want >= 60000", resp.Viewers[0].LastSeenAgoMs)
 	}
@@ -318,5 +321,81 @@ func TestServer_ListenAndServe_ContextCancellation(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("ListenAndServe did not return within 5 seconds after context cancellation")
+	}
+}
+
+func TestServer_handleHealth_IntervalAndResolutionFields(t *testing.T) {
+	s := New(0)
+	s.Subscriber()(vp9_stats.Period{}, vp9_stats.VideoQualitySample{
+		Nickname:        "v1",
+		SmoothBitrate:   3500000,
+		SmoothFPS:       25,
+		IntervalBitrate: 1200000,
+		IntervalFPS:     12.5,
+		IntervalStartUS: 1700000000000000,
+		IntervalEndUS:   1700000001050000,
+		FrameWidth:      960,
+		FrameHeight:     540,
+		FrameSID:        1,
+	})
+	rec := httptest.NewRecorder()
+	s.handleHealth(rec, httptest.NewRequest("GET", "/health", nil))
+	var response struct {
+		Viewers []map[string]json.RawMessage `json:"viewers"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Viewers) != 1 {
+		t.Fatalf("got %d viewers, want 1", len(response.Viewers))
+	}
+	want := map[string]float64{
+		"smooth_bitrate_bps": 3500000,
+		"smooth_fps":         25,
+		"bitrate_1s_bps":     1200000,
+		"fps_1s":             12.5,
+		"interval_start_us":  1700000000000000,
+		"interval_end_us":    1700000001050000,
+		"frame_width":        960,
+		"frame_height":       540,
+		"frame_sid":          1,
+	}
+	for name, value := range want {
+		var got float64
+		if err := json.Unmarshal(response.Viewers[0][name], &got); err != nil || got != value {
+			t.Errorf("%s = %v (%v), want %v", name, got, err, value)
+		}
+	}
+}
+
+type snapshotWriter struct {
+	*httptest.ResponseRecorder
+	beforeWrite func()
+}
+
+func (w snapshotWriter) Write(data []byte) (int, error) {
+	w.beforeWrite()
+	return w.ResponseRecorder.Write(data)
+}
+
+func TestHealthWritesDoNotBlockSamples(t *testing.T) {
+	s := New(0)
+	sub := s.Subscriber()
+	sub(vp9_stats.Period{}, vp9_stats.VideoQualitySample{Nickname: "v1", FramesComplete: 100})
+	rec := httptest.NewRecorder()
+	writer := snapshotWriter{rec, func() {
+		if !s.mu.TryLock() {
+			t.Fatal("HTTP writes hold the sample lock")
+		}
+		s.mu.Unlock()
+		sub(vp9_stats.Period{}, vp9_stats.VideoQualitySample{Nickname: "v1", FramesComplete: 200})
+	}}
+	s.handleHealth(writer, httptest.NewRequest("GET", "/health", nil))
+	var response healthResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Viewers[0].FramesComplete != 100 || s.viewers["v1"].Sample.FramesComplete != 200 {
+		t.Fatal("HTTP response did not preserve its snapshot while samples advanced")
 	}
 }

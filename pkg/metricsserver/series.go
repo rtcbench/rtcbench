@@ -43,9 +43,9 @@ func (t Thresholds) empty() bool {
 }
 
 func (t Thresholds) below(vs *viewerState) bool {
-	return (t.MinFPS > 0 && float64(vs.SmoothFPS) < t.MinFPS) ||
-		(t.MinBitrateBps > 0 && float64(vs.SmoothBitrateBps) < t.MinBitrateBps) ||
-		(t.MaxJitterUS > 0 && vs.FrameJitterUS > t.MaxJitterUS) ||
+	return (t.MinFPS > 0 && float64(vs.Sample.SmoothFPS) < t.MinFPS) ||
+		(t.MinBitrateBps > 0 && float64(vs.Sample.SmoothBitrate) < t.MinBitrateBps) ||
+		(t.MaxJitterUS > 0 && vs.Sample.FrameJitterUS > t.MaxJitterUS) ||
 		(t.MaxRTTMS > 0 && vs.RTTMS > t.MaxRTTMS)
 }
 
@@ -220,7 +220,7 @@ func (s *Server) step(at time.Time) {
 		update.Viewers, update.Buckets = &viewers, nil
 	} else {
 		for _, vs := range rec.added {
-			update.Names = append(update.Names, vs.Nickname)
+			update.Names = append(update.Names, vs.Sample.Nickname)
 		}
 		for _, vs := range rec.dirty {
 			update.Rows = append(update.Rows, append([]float64{float64(vs.index)}, vs.row(at)...))
@@ -313,7 +313,7 @@ func (s *Server) viewersLocked(now time.Time) Viewers {
 		viewers.Interval = s.rec.hInterval.Milliseconds()
 	}
 	for _, vs := range s.order {
-		viewers.Names = append(viewers.Names, vs.Nickname)
+		viewers.Names = append(viewers.Names, vs.Sample.Nickname)
 		viewers.Rows = append(viewers.Rows, vs.row(now))
 		viewers.History = append(viewers.History, History{Offset: vs.offset, Values: slices.Clone(vs.history)})
 	}
@@ -331,22 +331,22 @@ func (s *Server) point(at time.Time) []float64 {
 	rtt := make([]float64, 0, len(s.order))
 	thresholds := s.rec.thresholds
 	for _, vs := range s.order {
-		complete += vs.FramesComplete
-		lost += vs.FramesLost
-		pli += vs.PLISent
+		complete += vs.Sample.FramesComplete
+		lost += vs.Sample.FramesLost
+		pli += vs.Sample.RTCP.PLISent
 		if at.Sub(vs.LastSeenAt) <= activeViewerWindow {
 			active++
-			bitrate += float64(vs.SmoothBitrateBps)
-			fps = append(fps, float64(vs.SmoothFPS))
-			dec = append(dec, float64(vs.DecoderSmoothFPS))
-			jitter = append(jitter, vs.FrameJitterUS)
+			bitrate += float64(vs.Sample.SmoothBitrate)
+			fps = append(fps, float64(vs.Sample.SmoothFPS))
+			dec = append(dec, float64(vs.Sample.DecoderSmoothFPS))
+			jitter = append(jitter, vs.Sample.FrameJitterUS)
 			if vs.RTTMS > 0 {
 				rtt = append(rtt, vs.RTTMS)
 			}
 			if thresholds.below(vs) {
 				below++
 			}
-			layers[min(int(vs.MaxRecvSID), 2)]++
+			layers[min(int(vs.Sample.SVC.MaxRecvSID), 2)]++
 		}
 	}
 	var errors float64
@@ -365,11 +365,11 @@ func (s *Server) point(at time.Time) []float64 {
 
 func (vs *viewerState) row(now time.Time) []float64 {
 	return []float64{
-		math.Round(float64(vs.SmoothBitrateBps)), round2(float64(vs.SmoothFPS)),
-		round2(float64(vs.DecoderSmoothFPS)), round2(float64(vs.DecoderBufferFPS)),
-		float64(vs.EstimatedDecoderFPS), math.Round(vs.FrameJitterUS),
-		float64(vs.FramesComplete), float64(vs.FramesLost), float64(vs.PLISent),
-		float64(vs.MaxRecvSID), float64(vs.MaxRecvTID), float64(vs.SampleCount),
+		math.Round(float64(vs.Sample.SmoothBitrate)), round2(float64(vs.Sample.SmoothFPS)),
+		round2(float64(vs.Sample.DecoderSmoothFPS)), round2(float64(vs.Sample.DecoderBufferFPS)),
+		float64(vs.Sample.EstimatedDecoderFPS), math.Round(vs.Sample.FrameJitterUS),
+		float64(vs.Sample.FramesComplete), float64(vs.Sample.FramesLost), float64(vs.Sample.RTCP.PLISent),
+		float64(vs.Sample.SVC.MaxRecvSID), float64(vs.Sample.SVC.MaxRecvTID), float64(vs.SampleCount),
 		math.Round(now.Sub(vs.LastSeenAt).Seconds()*10) / 10,
 		round2(vs.RTTMS),
 	}

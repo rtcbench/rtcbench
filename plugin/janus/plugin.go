@@ -7,11 +7,13 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 	"github.com/rtcbench/rtcbench"
+	"github.com/rtcbench/rtcbench/pkg/gcc"
 	"github.com/rtcbench/rtcbench/pkg/ivf"
 	"github.com/rtcbench/rtcbench/pkg/log"
 	"github.com/rtcbench/rtcbench/pkg/pionutil"
@@ -34,6 +36,7 @@ type Plugin struct {
 	log                *log.Logger
 	logRegistry        *log.Registry
 	clientIP           string
+	publishers         int
 	cameras            *ivf.Cameras
 	svcConfig          rtcbench.SVCCameraConfig
 	enableRecording    bool
@@ -52,9 +55,29 @@ func NewPlugin() rtcbench.Plugin {
 }
 
 func (p *Plugin) Setup(ctx context.Context, e rtcbench.PluginEnv) error {
-	baseURL := e.Config().Spec.PluginConfig[PluginID].(map[string]any)[cfgServerRoot].(string)
+	settings := e.Config().Spec.PluginConfig[PluginID].(map[string]any)
+	baseURL := settings[cfgServerRoot].(string)
+	p.publishers = e.Config().Spec.Conference.UsersPerRoom
+	if value, present := settings["maxPublishers"]; present {
+		limit, ok := value.(int)
+		switch number := value.(type) {
+		case uint64:
+			limit = int(number)
+			ok = limit > 0 && uint64(limit) == number
+		case int64:
+			limit = int(number)
+			ok = int64(limit) == number
+		case float64:
+			limit = int(number)
+			ok = float64(limit) == number
+		}
+		if !ok || limit < max(1, p.publishers) {
+			return fmt.Errorf("janus: maxPublishers must be an integer at least usersPerRoom")
+		}
+		p.publishers = limit
+	}
 	allowInsecure := false
-	if value, present := e.Config().Spec.PluginConfig[PluginID].(map[string]any)[cfgAllowInsecure]; present {
+	if value, present := settings[cfgAllowInsecure]; present {
 		var valid bool
 		allowInsecure, valid = value.(bool)
 		if !valid {
@@ -63,6 +86,8 @@ func (p *Plugin) Setup(ctx context.Context, e rtcbench.PluginEnv) error {
 	}
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConnsPerHost = max(2, e.Config().Spec.Conference.UsersPerRoom*e.Config().Spec.Conference.TotalRooms*2)
+	transport.MaxIdleConns = transport.MaxIdleConnsPerHost
 	if allowInsecure {
 		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
@@ -155,6 +180,8 @@ func pionProfileFromCore(c *rtcbench.ImpairmentProfile) *pionutil.ImpairmentProf
 	return &pionutil.ImpairmentProfile{
 		Name:         c.Name,
 		BandwidthBps: c.BandwidthBps,
+		BurstBytes:   c.BurstBytes,
+		QueueLatency: c.QueueLatency,
 		BaseLatency:  c.BaseLatency,
 		JitterStddev: c.JitterStddev,
 		LossPercent:  c.LossPercent,
@@ -171,6 +198,7 @@ type participant struct {
 	log              *log.Logger
 	session          *janus.Session
 	pc               *webrtc.PeerConnection
+	recvPC           *webrtc.PeerConnection
 	startPublishLoop func() context.CancelFunc
 	publishCancel    context.CancelFunc
 	rttCancel        context.CancelFunc
@@ -193,40 +221,42 @@ func (p *participant) JoinRoom(ctx context.Context, req *rtcbench.JoinRequest) e
 	}
 	p.mu.Unlock()
 
-	var (
-		session          *janus.Session
-		pc               *webrtc.PeerConnection
-		startPublishLoop func() context.CancelFunc
-		rttCancel        context.CancelFunc
-	)
-	switch p.role {
-	case rtcbench.Sender:
-		session, pc, startPublishLoop, err = p.plugin.joinSender(ctx, p.log, roomID, p.userID, p.impairment)
-	case rtcbench.Viewer:
-		session, pc, err = p.plugin.joinViewer(ctx, p.log, roomID, p.userID, p.impairment)
-		if err == nil && p.plugin.observeReceiverRTT != nil {
-			rttCtx, cancel := context.WithCancel(context.Background())
-			rttCancel = cancel
-			go pionutil.PollPeerConnectionRTT(
-				rttCtx,
-				2*time.Second,
-				func() *webrtc.PeerConnection { return pc },
-				func(rtt time.Duration) { p.plugin.observeReceiverRTT(p.userID, rtt) },
-			)
-		}
-	default:
+	if p.role != rtcbench.Sender && p.role != rtcbench.Viewer && p.role != rtcbench.Both {
 		return rtcbench.ErrUnsupportedRole
 	}
+	session, handleID, joined, err := p.plugin.joinPublisher(ctx, p.log, roomID, p.userID)
 	if err != nil {
-		if rttCancel != nil {
-			rttCancel()
+		return err
+	}
+	var pc, recvPC *webrtc.PeerConnection
+	var startPublishLoop func() context.CancelFunc
+	if p.role != rtcbench.Viewer {
+		pc, startPublishLoop, err = p.plugin.startSender(p.log, session, handleID, p.impairment)
+	}
+	if err == nil && p.role != rtcbench.Sender {
+		recvPC, err = p.plugin.subscribe(p.log, session, handleID, joined, roomID, p.userID, p.impairment)
+	}
+	if err != nil {
+		session.Close()
+		if pc != nil {
+			_ = pc.Close()
 		}
 		return err
+	}
+	var rttCancel context.CancelFunc
+	if recvPC != nil && p.plugin.observeReceiverRTT != nil {
+		rttCtx, cancel := context.WithCancel(ctx)
+		rttCancel = cancel
+		go pionutil.PollPeerConnectionRTT(rttCtx, 2*time.Second,
+			func() *webrtc.PeerConnection { return recvPC },
+			func(rtt time.Duration) { p.plugin.observeReceiverRTT(p.userID, rtt) },
+		)
 	}
 
 	p.mu.Lock()
 	p.session = session
 	p.pc = pc
+	p.recvPC = recvPC
 	p.startPublishLoop = startPublishLoop
 	p.rttCancel = rttCancel
 	p.mu.Unlock()
@@ -241,10 +271,12 @@ func (p *participant) Close() error {
 	p.mu.Lock()
 	session := p.session
 	pc := p.pc
+	recvPC := p.recvPC
 	publishCancel := p.publishCancel
 	rttCancel := p.rttCancel
 	p.session = nil
 	p.pc = nil
+	p.recvPC = nil
 	p.startPublishLoop = nil
 	p.publishCancel = nil
 	p.rttCancel = nil
@@ -259,6 +291,9 @@ func (p *participant) Close() error {
 	if session != nil {
 		session.Close()
 	}
+	if recvPC != nil {
+		_ = recvPC.Close()
+	}
 	if pc != nil {
 		return pc.Close()
 	}
@@ -268,7 +303,7 @@ func (p *participant) Close() error {
 func (p *participant) PublishVideo(ctx context.Context, req *rtcbench.PublishVideoRequest) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.role != rtcbench.Sender {
+	if p.role != rtcbench.Sender && p.role != rtcbench.Both {
 		return rtcbench.ErrUnsupportedCapability
 	}
 	if p.session == nil || p.pc == nil {
@@ -287,7 +322,7 @@ func (p *participant) PublishVideo(ctx context.Context, req *rtcbench.PublishVid
 func (p *participant) UnpublishVideo(ctx context.Context, req *rtcbench.UnpublishVideoRequest) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.role != rtcbench.Sender {
+	if p.role != rtcbench.Sender && p.role != rtcbench.Both {
 		return rtcbench.ErrUnsupportedCapability
 	}
 	if p.publishCancel == nil {
@@ -298,14 +333,10 @@ func (p *participant) UnpublishVideo(ctx context.Context, req *rtcbench.Unpublis
 	return nil
 }
 
-func (p *Plugin) joinSender(ctx context.Context, l *log.Logger, roomID int64, userID string, impairment *pionutil.ImpairmentBinding) (*janus.Session, *webrtc.PeerConnection, func() context.CancelFunc, error) {
-	if p.cameras == nil {
-		return nil, nil, nil, fmt.Errorf("%w: no IVF files configured for sender", rtcbench.ErrCannotJoinRoom)
-	}
-
+func (p *Plugin) joinPublisher(ctx context.Context, l *log.Logger, roomID int64, userID string) (*janus.Session, int64, *janus.JanusMsg, error) {
 	sessionID, err := p.client.CreateSession()
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("%w: create session: %v", rtcbench.ErrCannotJoinRoom, err)
+		return nil, 0, nil, fmt.Errorf("%w: create session: %v", rtcbench.ErrCannotJoinRoom, err)
 	}
 	l.Infof("session created: %d", sessionID)
 
@@ -314,28 +345,57 @@ func (p *Plugin) joinSender(ctx context.Context, l *log.Logger, roomID int64, us
 	handleID, err := p.client.AttachPlugin(sessionID, videoroomPlugin)
 	if err != nil {
 		session.Close()
-		return nil, nil, nil, fmt.Errorf("%w: attach plugin: %v", rtcbench.ErrCannotJoinRoom, err)
+		return nil, 0, nil, fmt.Errorf("%w: attach plugin: %v", rtcbench.ErrCannotJoinRoom, err)
 	}
 	l.Infof("handle attached: %d", handleID)
 
-	joined, err := session.Send(handleID, map[string]any{
+	body := map[string]any{
 		"request": "join",
 		"ptype":   "publisher",
 		"room":    roomID,
 		"display": userID,
-	}, nil)
+	}
+	joined, err := session.Send(handleID, body, nil)
+	if err == nil && joined.PluginData != nil && joined.PluginData.Data["error_code"] == float64(426) {
+		_, err = session.Send(handleID, map[string]any{
+			"request": "create", "room": roomID,
+			"publishers": p.publishers, "videocodec": "vp9",
+		}, nil)
+		if err == nil {
+			joined, err = session.Send(handleID, body, nil)
+		}
+	}
 	if err != nil {
 		session.Close()
-		return nil, nil, nil, fmt.Errorf("%w: join: %v", rtcbench.ErrCannotJoinRoom, err)
+		return nil, 0, nil, fmt.Errorf("%w: join: %v", rtcbench.ErrCannotJoinRoom, err)
 	}
 	if joined.PluginData == nil || joined.PluginData.Data["videoroom"] != "joined" {
 		session.Close()
-		return nil, nil, nil, fmt.Errorf("%w: unexpected join response: %v", rtcbench.ErrCannotJoinRoom, joined)
+		return nil, 0, nil, fmt.Errorf("%w: unexpected join response: %v", rtcbench.ErrCannotJoinRoom, joined)
 	}
 	l.Infof("joined room %d as publisher", roomID)
 
-	const initialBitrateBps = 3_500_000
-	svc := ivf.ResolveSVC(p.cameras.Paths(), p.svcConfig.Mode, p.svcConfig.SpatialLayers, p.svcConfig.TemporalLayers, initialBitrateBps)
+	return session, handleID, joined, nil
+}
+
+func (p *Plugin) startSender(l *log.Logger, session *janus.Session, handleID int64, impairment *pionutil.ImpairmentBinding) (*webrtc.PeerConnection, func() context.CancelFunc, error) {
+	if p.cameras == nil {
+		return nil, nil, fmt.Errorf("%w: no IVF files configured for sender", rtcbench.ErrCannotJoinRoom)
+	}
+	var err error
+	svc := ivf.ResolveSVC(p.cameras.Paths(), p.svcConfig.Mode, p.svcConfig.SpatialLayers, p.svcConfig.TemporalLayers, ivf.DefaultSVCTargetBitrateBps)
+	keyframeRequested := &atomic.Bool{}
+	svc.Config.KeyframeRequested = keyframeRequested
+	padding := &gcc.Padding{}
+	if svc.Enabled {
+		if err := ivf.UseLadder(&svc.Config, p.cameras.Paths(), p.svcConfig.Ladder); err != nil {
+			session.Close()
+			return nil, nil, fmt.Errorf("%w: %v", rtcbench.ErrCannotJoinRoom, err)
+		}
+		svc.Config.SendCounts = padding.SendCounts
+	}
+	svc.Config.PaddingBitrateBps = ivf.PadUpToBitrate(svc.Config)
+	svc.Config.Pad = padding.Pad
 
 	var (
 		pc        *webrtc.PeerConnection
@@ -346,10 +406,10 @@ func (p *Plugin) joinSender(ctx context.Context, l *log.Logger, roomID int64, us
 	if svc.Enabled {
 		var rtpTrack *webrtc.TrackLocalStaticRTP
 		var getBitrate func() int
-		pc, rtpTrack, getBitrate, offerSDP, err = janus.StartPionPublisher(l, p.clientIP, initialBitrateBps, impairment)
+		pc, rtpTrack, getBitrate, offerSDP, err = janus.StartPionPublisher(l, p.clientIP, svc.Config.TargetBitrateBps, impairment, keyframeRequested, padding)
 		if err != nil {
 			session.Close()
-			return nil, nil, nil, fmt.Errorf("%w: pion publisher: %v", rtcbench.ErrCannotJoinRoom, err)
+			return nil, nil, fmt.Errorf("%w: pion publisher: %v", rtcbench.ErrCannotJoinRoom, err)
 		}
 		l.Infof("SVC config: %d spatial x %d temporal layers", svc.Config.NumSpatialLayers, svc.Config.NumTemporalLayers)
 		startLoop = func() context.CancelFunc {
@@ -359,14 +419,14 @@ func (p *Plugin) joinSender(ctx context.Context, l *log.Logger, roomID int64, us
 		}
 	} else {
 		var sampleTrack *webrtc.TrackLocalStaticSample
-		pc, sampleTrack, offerSDP, err = janus.StartSimplePublisher(l, p.clientIP, impairment)
+		pc, sampleTrack, offerSDP, err = janus.StartSimplePublisher(l, p.clientIP, impairment, keyframeRequested)
 		if err != nil {
 			session.Close()
-			return nil, nil, nil, fmt.Errorf("%w: pion publisher: %v", rtcbench.ErrCannotJoinRoom, err)
+			return nil, nil, fmt.Errorf("%w: pion publisher: %v", rtcbench.ErrCannotJoinRoom, err)
 		}
 		startLoop = func() context.CancelFunc {
 			loopCtx, cancel := context.WithCancel(context.Background())
-			go ivf.LoopIntoTrackUntil(loopCtx, l, sampleTrack, p.cameras.NewSource())
+			go ivf.LoopIntoTrackUntil(loopCtx, l, sampleTrack, p.cameras.NewSource(), keyframeRequested)
 			return cancel
 		}
 	}
@@ -382,20 +442,20 @@ func (p *Plugin) joinSender(ctx context.Context, l *log.Logger, roomID int64, us
 	if err != nil {
 		session.Close()
 		_ = pc.Close()
-		return nil, nil, nil, fmt.Errorf("%w: publish: %v", rtcbench.ErrCannotJoinRoom, err)
+		return nil, nil, fmt.Errorf("%w: publish: %v", rtcbench.ErrCannotJoinRoom, err)
 	}
 	if configured.PluginData != nil {
 		if errMsg, ok := configured.PluginData.Data["error"].(string); ok {
 			errCode, _ := configured.PluginData.Data["error_code"].(float64)
 			session.Close()
 			_ = pc.Close()
-			return nil, nil, nil, fmt.Errorf("%w: publish: janus error %d: %s", rtcbench.ErrCannotJoinRoom, int(errCode), errMsg)
+			return nil, nil, fmt.Errorf("%w: publish: janus error %d: %s", rtcbench.ErrCannotJoinRoom, int(errCode), errMsg)
 		}
 	}
 	if configured.JSEP == nil {
 		session.Close()
 		_ = pc.Close()
-		return nil, nil, nil, fmt.Errorf("%w: publish response missing JSEP answer", rtcbench.ErrCannotJoinRoom)
+		return nil, nil, fmt.Errorf("%w: publish response missing JSEP answer", rtcbench.ErrCannotJoinRoom)
 	}
 	l.Infof("configured, got JSEP answer")
 
@@ -405,90 +465,20 @@ func (p *Plugin) joinSender(ctx context.Context, l *log.Logger, roomID int64, us
 	}); err != nil {
 		session.Close()
 		_ = pc.Close()
-		return nil, nil, nil, fmt.Errorf("%w: SetRemoteDescription: %v", rtcbench.ErrCannotJoinRoom, err)
+		return nil, nil, fmt.Errorf("%w: SetRemoteDescription: %v", rtcbench.ErrCannotJoinRoom, err)
 	}
 
-	return session, pc, startLoop, nil
+	return pc, startLoop, nil
 }
 
-func (p *Plugin) joinViewer(ctx context.Context, l *log.Logger, roomID int64, userID string, impairment *pionutil.ImpairmentBinding) (*janus.Session, *webrtc.PeerConnection, error) {
-	sessionID, err := p.client.CreateSession()
+func (p *Plugin) subscribe(l *log.Logger, session *janus.Session, pubHandleID int64, joined *janus.JanusMsg, roomID int64, userID string, impairment *pionutil.ImpairmentBinding) (*webrtc.PeerConnection, error) {
+	subHandleID, err := p.client.AttachPlugin(session.ID(), videoroomPlugin)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: create session: %v", rtcbench.ErrCannotJoinRoom, err)
+		return nil, fmt.Errorf("%w: attach subscriber: %v", rtcbench.ErrCannotJoinRoom, err)
 	}
-	l.Infof("session created: %d", sessionID)
-
-	session := janus.NewSession(ctx, p.client, sessionID, l)
-
-	// Attach a publisher handle just to discover active publishers.
-	pubHandleID, err := p.client.AttachPlugin(sessionID, videoroomPlugin)
+	pc, err := janus.NewSubscriber(l, p.clientIP, impairment)
 	if err != nil {
-		session.Close()
-		return nil, nil, fmt.Errorf("%w: attach pub handle: %v", rtcbench.ErrCannotJoinRoom, err)
-	}
-
-	joined, err := session.Send(pubHandleID, map[string]any{
-		"request": "join",
-		"ptype":   "publisher",
-		"room":    roomID,
-		"display": userID + "-discovery",
-	}, nil)
-	if err != nil {
-		session.Close()
-		return nil, nil, fmt.Errorf("%w: publisher join: %v", rtcbench.ErrCannotJoinRoom, err)
-	}
-	if joined.PluginData == nil || joined.PluginData.Data["videoroom"] != "joined" {
-		session.Close()
-		return nil, nil, fmt.Errorf("%w: unexpected publisher join response", rtcbench.ErrCannotJoinRoom)
-	}
-
-	pubs, _ := joined.PluginData.Data["publishers"].([]any)
-	if len(pubs) == 0 {
-		session.Close()
-		return nil, nil, fmt.Errorf("%w: no publishers in room %d", rtcbench.ErrCannotJoinRoom, roomID)
-	}
-	streams := make([]map[string]any, 0, len(pubs))
-	for _, pub := range pubs {
-		m, ok := pub.(map[string]any)
-		if !ok {
-			continue
-		}
-		if id, ok := m["id"]; ok {
-			streams = append(streams, map[string]any{"feed": id})
-		}
-	}
-	if len(streams) == 0 {
-		session.Close()
-		return nil, nil, fmt.Errorf("%w: could not extract publisher IDs", rtcbench.ErrCannotJoinRoom)
-	}
-	l.Infof("found %d publisher(s), subscribing", len(streams))
-
-	subHandleID, err := p.client.AttachPlugin(sessionID, videoroomPlugin)
-	if err != nil {
-		session.Close()
-		return nil, nil, fmt.Errorf("%w: attach sub handle: %v", rtcbench.ErrCannotJoinRoom, err)
-	}
-
-	attached, err := session.Send(subHandleID, map[string]any{
-		"request": "join",
-		"ptype":   "subscriber",
-		"room":    roomID,
-		"streams": streams,
-	}, nil)
-	if err != nil {
-		session.Close()
-		return nil, nil, fmt.Errorf("%w: subscriber join: %v", rtcbench.ErrCannotJoinRoom, err)
-	}
-	if attached.JSEP == nil {
-		session.Close()
-		return nil, nil, fmt.Errorf("%w: subscriber join response missing JSEP offer", rtcbench.ErrCannotJoinRoom)
-	}
-	l.Infof("attached, got JSEP offer from Janus")
-
-	pc, answerSDP, err := janus.StartPionSubscriber(l, p.clientIP, attached.JSEP.SDP, impairment)
-	if err != nil {
-		session.Close()
-		return nil, nil, fmt.Errorf("%w: pion subscriber: %v", rtcbench.ErrCannotJoinRoom, err)
+		return nil, err
 	}
 
 	pc.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
@@ -516,20 +506,75 @@ func (p *Plugin) joinViewer(ctx context.Context, l *log.Logger, roomID int64, us
 		l.Infof("[pion] ConnectionState: %s", s)
 	})
 
-	started, err := session.Send(subHandleID, map[string]any{
-		"request": "start",
-	}, &janus.JSEP{Type: "answer", SDP: answerSDP})
-	if err != nil {
-		session.Close()
-		_ = pc.Close()
-		return nil, nil, fmt.Errorf("%w: start: %v", rtcbench.ErrCannotJoinRoom, err)
-	}
-	if started.PluginData == nil {
-		session.Close()
-		_ = pc.Close()
-		return nil, nil, fmt.Errorf("%w: unexpected start response", rtcbench.ErrCannotJoinRoom)
-	}
-	l.Infof("started, streaming")
+	go func() {
+		known := map[float64]bool{}
+		attached := false
+		update := func(msg *janus.JanusMsg) error {
+			if msg.PluginData == nil {
+				return nil
+			}
+			data := msg.PluginData.Data
+			for _, key := range []string{"unpublished", "leaving"} {
+				if id, ok := data[key].(float64); ok {
+					delete(known, id)
+				}
+			}
+			pubs, _ := data["publishers"].([]any)
+			streams := publisherStreams(pubs, known)
+			if len(streams) == 0 {
+				return nil
+			}
+			body := map[string]any{"request": "subscribe", "streams": streams}
+			if !attached {
+				body["request"], body["ptype"], body["room"] = "join", "subscriber", roomID
+			}
+			response, err := session.Send(subHandleID, body, nil)
+			if err != nil {
+				return err
+			}
+			if response.JSEP == nil {
+				return fmt.Errorf("subscriber response missing offer: %v", response.PluginData)
+			}
+			answer, err := janus.AnswerSubscriber(pc, response.JSEP.SDP)
+			if err != nil {
+				return err
+			}
+			if _, err := session.Send(subHandleID, map[string]any{"request": "start"}, &janus.JSEP{Type: "answer", SDP: answer}); err != nil {
+				return err
+			}
+			attached = true
+			for _, stream := range streams {
+				known[stream["feed"].(float64)] = true
+			}
+			return nil
+		}
+		if err := update(joined); err != nil {
+			l.Errorf("subscribe: %v", err)
+		}
+		for {
+			select {
+			case <-session.Done():
+				return
+			case event := <-session.Events():
+				if event.Sender == pubHandleID {
+					if err := update(event); err != nil {
+						l.Errorf("subscribe: %v", err)
+					}
+				}
+			}
+		}
+	}()
+	return pc, nil
+}
 
-	return session, pc, nil
+func publisherStreams(publishers []any, known map[float64]bool) []map[string]any {
+	var streams []map[string]any
+	for _, publisher := range publishers {
+		pub, _ := publisher.(map[string]any)
+		id, ok := pub["id"].(float64)
+		if ok && !known[id] {
+			streams = append(streams, map[string]any{"feed": id})
+		}
+	}
+	return streams
 }

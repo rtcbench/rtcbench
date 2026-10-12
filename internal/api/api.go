@@ -182,7 +182,9 @@ func (s *Server) listRuns(w http.ResponseWriter, _ *http.Request) {
 	s.mu.Lock()
 	runs := make([]Run, 0, len(s.runs))
 	for _, rn := range s.runs {
-		runs = append(runs, rn.Run)
+		item := rn.Run
+		item.Summary = nil
+		runs = append(runs, item)
 	}
 	s.mu.Unlock()
 	slices.SortFunc(runs, func(a, b Run) int { return b.StartedAt.Compare(a.StartedAt) })

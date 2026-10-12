@@ -2,12 +2,15 @@ package ivf
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 	"github.com/rtcbench/rtcbench/pkg/log"
 )
+
+const minKeyframeSendInterval = 300 * time.Millisecond
 
 // LoopIntoTrack continuously reads frames from src and writes them into
 // track, pacing by IVF timestamps. It uses wall-clock-relative timing
@@ -18,7 +21,7 @@ func LoopIntoTrack(
 	track *webrtc.TrackLocalStaticSample,
 	src FrameSource,
 ) {
-	LoopIntoTrackUntil(context.Background(), l, track, src)
+	LoopIntoTrackUntil(context.Background(), l, track, src, nil)
 }
 
 func LoopIntoTrackUntil(
@@ -26,9 +29,11 @@ func LoopIntoTrackUntil(
 	l *log.Logger,
 	track *webrtc.TrackLocalStaticSample,
 	src FrameSource,
+	keyframeRequested *atomic.Bool,
 ) {
 	defer src.Close()
 	nextTime := time.Now()
+	var lastKeyframeRequest time.Time
 
 	for {
 		select {
@@ -37,6 +42,13 @@ func LoopIntoTrackUntil(
 		default:
 		}
 
+		if keyframeRequested != nil && keyframeRequested.Swap(false) {
+			now := time.Now()
+			if skipper, ok := src.(interface{ SkipToKeyframe() bool }); ok && now.Sub(lastKeyframeRequest) >= minKeyframeSendInterval {
+				lastKeyframeRequest = now
+				skipper.SkipToKeyframe()
+			}
+		}
 		data, dur, err := src.NextFrame()
 		if err != nil {
 			l.Errorf("[ivf] NextFrame: %v", err)

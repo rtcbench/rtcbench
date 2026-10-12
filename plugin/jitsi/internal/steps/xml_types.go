@@ -243,6 +243,7 @@ type RTPDescription struct {
 	Media            string            `xml:"media,attr"`
 	PayloadTypes     []PayloadType
 	Sources          []RTPSource
+	SSRCGroups       []SSRCGroup
 	RTCPMux          *RTCPMuxElem
 	HeaderExts       []RTPHeaderExt
 	ExtmapAllowMixed *ExtmapAllowMixed
@@ -290,6 +291,18 @@ type RTPSource struct {
 	SSRC       string          `xml:"ssrc,attr"`
 	VideoType  string          `xml:"videoType,attr"`
 	Parameters []SSMAParameter
+}
+
+// SSRCGroup pairs sources, such as a video SSRC and its RTX SSRC (semantics FID).
+type SSRCGroup struct {
+	XMLName   xml.Name `xml:"urn:xmpp:jingle:apps:rtp:ssma:0 ssrc-group"`
+	Semantics string   `xml:"semantics,attr"`
+	Sources   []SSRCGroupSource
+}
+
+type SSRCGroupSource struct {
+	XMLName xml.Name `xml:"urn:xmpp:jingle:apps:rtp:ssma:0 source"`
+	SSRC    string   `xml:"ssrc,attr"`
 }
 
 type SSMAParameter struct {

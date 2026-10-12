@@ -29,6 +29,13 @@ type Sample struct {
 	PLISent             int64            `json:"pli_sent"`
 	MaxRecvSID          uint8            `json:"max_recv_sid"`
 	MaxRecvTID          uint8            `json:"max_recv_tid"`
+	Bitrate1sBps        float64          `json:"bitrate_1s_bps"`
+	FPS1s               float64          `json:"fps_1s"`
+	IntervalStartUS     int64            `json:"interval_start_us"`
+	IntervalEndUS       int64            `json:"interval_end_us"`
+	FrameWidth          uint16           `json:"frame_width"`
+	FrameHeight         uint16           `json:"frame_height"`
+	FrameSID            uint8            `json:"frame_sid"`
 	Errors              map[string]int32 `json:"errors,omitempty"`
 }
 
@@ -86,6 +93,13 @@ func (w *Writer) Subscriber() func(vp9_stats.Period, vp9_stats.VideoQualitySampl
 			PLISent:             sample.RTCP.PLISent,
 			MaxRecvSID:          sample.SVC.MaxRecvSID,
 			MaxRecvTID:          sample.SVC.MaxRecvTID,
+			Bitrate1sBps:        float64(sample.IntervalBitrate),
+			FPS1s:               float64(sample.IntervalFPS),
+			IntervalStartUS:     sample.IntervalStartUS,
+			IntervalEndUS:       sample.IntervalEndUS,
+			FrameWidth:          sample.FrameWidth,
+			FrameHeight:         sample.FrameHeight,
+			FrameSID:            sample.FrameSID,
 			Errors:              errMap,
 		}
 		w.mu.Lock()

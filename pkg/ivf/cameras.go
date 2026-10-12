@@ -40,21 +40,20 @@ type Cameras struct {
 // NewCameras loads IVF files from dir. If inMemory is true, all frames
 // are pre-parsed into memory; otherwise only file paths are resolved.
 func NewCameras(dir string, inMemory bool) (*Cameras, error) {
+	paths, err := LoadCameraPaths(dir)
+	if err != nil {
+		return nil, err
+	}
 	if inMemory {
 		cams, err := LoadCameras(dir)
 		if err != nil {
 			return nil, err
 		}
-		return &Cameras{cams: cams}, nil
-	}
-	paths, err := LoadCameraPaths(dir)
-	if err != nil {
-		return nil, err
+		return &Cameras{paths: paths, cams: cams}, nil
 	}
 	return &Cameras{paths: paths}, nil
 }
 
-// Paths returns the IVF file paths. Returns nil for in-memory cameras.
 func (c *Cameras) Paths() []string {
 	return c.paths
 }

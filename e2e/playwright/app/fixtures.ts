@@ -36,6 +36,7 @@ export async function drag(
   from: Locator,
   to: { x: number; y: number },
 ) {
+  await from.click({ trial: true });
   const box = await from.boundingBox();
   expect(box).not.toBeNull();
   await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);

@@ -104,12 +104,6 @@ func (s *Session) ContextCancel() context.CancelFunc {
 	return s.cancel
 }
 
-func (s *Session) resetPublishing() {
-	if s.cancel != nil {
-		s.cancel()
-	}
-}
-
 func NewClient(e rtcbench.PluginEnv) (*Client, error) {
 	cfg := e.Config()
 	options, _ := cfg.Spec.PluginConfig["jitsi"].(map[string]any)

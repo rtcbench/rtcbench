@@ -139,8 +139,8 @@ def poll_health_svc(
     Poll GET url until SVC layer conditions are met:
       - status == "ok"
       - at least min_active active viewers
-      - every active viewer has max_recv_sid >= min_sid and max_recv_tid >= min_tid
-      - every active viewer has smooth_bitrate_bps >= min_bitrate_bps and smooth_fps > 0
+      - every active viewer has frame_sid >= min_sid and max_recv_tid >= min_tid
+      - every active viewer has bitrate_1s_bps >= min_bitrate_bps and fps_1s > 0
 
     Returns the last passing health payload.
     Raises TimeoutError if the conditions are not met within timeout seconds.
@@ -155,14 +155,14 @@ def poll_health_svc(
             if (
                 data["status"] == "ok"
                 and len(active) >= min_active
-                and all(v["smooth_bitrate_bps"] >= min_bitrate_bps for v in active)
-                and all(v["smooth_fps"] > 0 for v in active)
-                and all(v.get("max_recv_sid", 0) >= min_sid for v in active)
+                and all(v["bitrate_1s_bps"] >= min_bitrate_bps for v in active)
+                and all(v["fps_1s"] > 0 for v in active)
+                and all(v["frame_sid"] >= min_sid for v in active)
                 and all(v.get("max_recv_tid", 0) >= min_tid for v in active)
             ):
                 return data
             svc_info = ", ".join(
-                f"sid={v.get('max_recv_sid', '?')}/tid={v.get('max_recv_tid', '?')}"
+                f"sid={v.get('frame_sid', '?')}/tid={v.get('max_recv_tid', '?')}"
                 for v in active
             )
             last_err = (
@@ -236,36 +236,38 @@ def rtcbench_run(
         cmd += ["--mount", f"type=bind,src={_docker_path(capture_dir)},dst=/tmp/captures"]
     cmd += ["rtcbench:latest", container_config]
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    proc.container_name = name  # attach container name for callers that need docker exec
+    with tempfile.TemporaryFile(mode="w+t") as output:
+        proc = subprocess.Popen(cmd, stdout=output, stderr=subprocess.STDOUT, text=True)
+        proc.container_name = name
 
-    for _ in range(30):
-        r = subprocess.run(
-            ["docker", "port", name, "9090"],
-            capture_output=True, text=True,
-        )
-        if r.returncode == 0 and r.stdout.strip():
-            host_port = r.stdout.strip().split(":")[-1]
-            break
-        time.sleep(0.5)
-    else:
-        raise RuntimeError(f"container {name} did not publish port 9090 within 15s")
+        for _ in range(30):
+            r = subprocess.run(
+                ["docker", "port", name, "9090"],
+                capture_output=True, text=True,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                host_port = r.stdout.strip().split(":")[-1]
+                break
+            time.sleep(0.5)
+        else:
+            raise RuntimeError(f"container {name} did not publish port 9090 within 15s")
 
-    try:
-        yield f"http://{_HEALTH_HOST}:{host_port}/health", proc
-    finally:
-        subprocess.run(["docker", "stop", name], capture_output=True, timeout=15)
-        out, _ = proc.communicate(timeout=15)
-        if out:
-            print(f"\n--- rtcbench output ({config.name}) ---\n{out}---")
+        try:
+            yield f"http://{_HEALTH_HOST}:{host_port}/health", proc
+        finally:
+            subprocess.run(["docker", "stop", name], capture_output=True, timeout=15)
+            proc.wait(timeout=15)
+            output.seek(0)
+            out = output.read()
+            if out:
+                print(f"\n--- rtcbench output ({config.name}) ---\n{out}---")
 
 
 def apply_bandwidth_limit(container_name: str, rate_kbit: int) -> None:
     """Apply a bandwidth limit using tc tbf (token bucket filter).
 
-    Creates a realistic bandwidth bottleneck where excess packets overflow
-    the buffer and get dropped, just like a congested router. The burst
-    parameter scales with the rate to avoid underflow at higher speeds.
+    Adds netem delay before TBF shaping, retaining TBF's bounded byte FIFO.
+    The burst parameter scales with the rate to avoid underflow at higher speeds.
 
     Requires NET_ADMIN capability and iproute2 in the container.
     """
@@ -274,22 +276,23 @@ def apply_bandwidth_limit(container_name: str, rate_kbit: int) -> None:
         ["docker", "exec", container_name, "tc", "qdisc", "del", "dev", "eth0", "root"],
         check=False, capture_output=True,
     )
-    # burst = max(15kb, rate_bytes_per_sec / 100) to scale with rate
+    # With a rate, netem schedules no packet before the previous one, so the jitter keeps
+    # packet order as paths and WebRTC's simulated network (allow_reordering=false) do; without
+    # one it reorders packets about a millisecond apart.
+    subprocess.run(
+        ["docker", "exec", container_name, "tc", "qdisc", "add", "dev", "eth0",
+         "root", "handle", "1:", "netem", "delay", "20ms", "5ms", "rate", "1gbit"],
+        check=True,
+    )
+    # TBF must retain its own FIFO; a netem child would override its queue limit.
     burst_bytes = max(15_000, rate_kbit * 1000 // 8 // 100)
     burst_kb = max(1, burst_bytes // 1000)
     subprocess.run(
         ["docker", "exec", container_name, "tc", "qdisc", "add", "dev", "eth0",
-         "root", "handle", "1:", "tbf",
+         "parent", "1:1", "handle", "10:", "tbf",
          "rate", f"{rate_kbit}kbit",
          "burst", f"{burst_kb}kb",
          "latency", "50ms"],
-        check=True,
-    )
-    # Add 20ms +/- 5ms delay as child to simulate real network path
-    subprocess.run(
-        ["docker", "exec", container_name, "tc", "qdisc", "add", "dev", "eth0",
-         "parent", "1:1", "handle", "10:", "netem",
-         "delay", "20ms", "5ms"],
         check=True,
     )
 

@@ -23,7 +23,7 @@ const Settings = createContext<PageOptions>({});
 export const PageTab = createContext<{
   open: (path: string) => void;
   title: (title: string) => void;
-  refresh?: (handler?: () => void) => void;
+  refresh?: (handler?: () => void, needed?: boolean) => void;
   selected: boolean;
 } | null>(null);
 const Dirty = createContext<

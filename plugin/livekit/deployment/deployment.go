@@ -76,6 +76,8 @@ rtc:
   port_range_end: %d
   use_external_ip: false
   node_ip: %s
+  congestion_control:
+    use_send_side_bwe: true
 keys:
   rtcbench: %s
 room:

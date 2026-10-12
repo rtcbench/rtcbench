@@ -2,6 +2,7 @@ package ivf
 
 import (
 	"bytes"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"testing"
@@ -159,8 +160,8 @@ func TestDiskSource_FrameDuration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("frame 0: %v", err)
 	}
-	if dur0 != 33*time.Millisecond {
-		t.Fatalf("frame 0: expected 33ms default, got %v", dur0)
+	if dur0 != time.Second/30 {
+		t.Fatalf("frame 0: expected 1/30 second, got %v", dur0)
 	}
 
 	// Second frame: 1/30 second = 33333333ns.
@@ -204,6 +205,36 @@ func TestMemSource_SingleFileWrap(t *testing.T) {
 		}
 		if len(data) != 1 || data[0] != w {
 			t.Fatalf("frame %d: got %v, want [%#x]", i, data, w)
+		}
+	}
+}
+
+func TestSourcesKeepHeaderCadenceAcrossCycles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "25fps.ivf")
+	writeTestIVF(t, path, [][]byte{{1}, {2}})
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary.LittleEndian.PutUint32(data[16:20], 25)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cams, err := LoadCameras(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []FrameSource{NewDiskSource([]string{path}), NewMemSource(cams)} {
+		defer source.Close()
+		for i := 0; i < 6; i++ {
+			_, duration, err := source.NextFrame()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if duration != 40*time.Millisecond {
+				t.Fatalf("%T frame %d: duration=%v", source, i, duration)
+			}
 		}
 	}
 }

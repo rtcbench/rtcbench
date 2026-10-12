@@ -42,8 +42,6 @@ func TestParseVP9PayloadDescriptor_MinimalOneByte(t *testing.T) {
 		{
 			name: "all ones",
 			// I=1 P=1 L=1 F=1 B=1 E=1 V=1 Z=1 = 0xFF
-			// But this is only 1 byte, so optional fields will be absent.
-			// Parser hits ptr>=len(payload) and returns early.
 			b:     0xFF,
 			wantI: 1, wantP: 1, wantL: 1, wantF: 1,
 			wantB: 1, wantE: 1, wantV: 1, wantZ: 1,
@@ -99,7 +97,11 @@ func TestParseVP9PayloadDescriptor_MinimalOneByte(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var desc PayloadDescriptor
 			err := ParseVP9PayloadDescriptor([]byte{tc.b}, &desc)
-			if err != nil {
+			if tc.wantI != 0 || tc.wantL != 0 || tc.wantV != 0 {
+				if !errors.Is(err, ErrTruncatedDescriptor) {
+					t.Fatalf("got err=%v, want ErrTruncatedDescriptor", err)
+				}
+			} else if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			if desc.I != tc.wantI {
@@ -145,7 +147,6 @@ func TestParseVP9PayloadDescriptor_PictureID(t *testing.T) {
 			// 7-bit PictureID (M=0)
 			// Byte 0: I=1 P=0 L=0 F=0 B=0 E=0 V=0 Z=0 = 0x80
 			// Byte 1: M=0, PictureID[6:0] = 0x42 = 66
-			// Byte 2: dummy payload byte so parser doesn't truncate
 			name:          "7-bit PictureID",
 			payload:       []byte{0x80, 0x42, 0x00},
 			wantPictureID: 0x42,
@@ -357,14 +358,14 @@ func TestParseVP9PayloadDescriptor_ReferenceIndices(t *testing.T) {
 			wantByteLen: 3,
 		},
 		{
-			// 3 pdiff bytes: first two have continuation=1, third stops regardless
+			// 3 pdiff bytes: first two have continuation=1, third stops
 			// Byte 0: P=1 F=1 = 0x50
 			// Byte 1: pdiff continuation=1 => 0x11
 			// Byte 2: pdiff continuation=1 => 0x21
-			// Byte 3: pdiff continuation=1 => 0x31 (loop ends at i=2, max 3 iterations)
+			// Byte 3: pdiff continuation=0 => 0x30
 			// Byte 4: dummy
 			name:        "3 pdiff bytes max",
-			payload:     []byte{0x50, 0x11, 0x21, 0x31, 0x00},
+			payload:     []byte{0x50, 0x11, 0x21, 0x30, 0x00},
 			wantByteLen: 4,
 		},
 		{
@@ -375,7 +376,7 @@ func TestParseVP9PayloadDescriptor_ReferenceIndices(t *testing.T) {
 			// Byte 3: continuation=0 => 0x00
 			// Byte 4: dummy
 			name:        "3 pdiff bytes last stops",
-			payload:     []byte{0x50, 0x01, 0x01, 0x00, 0x00},
+			payload:     []byte{0x50, 0x03, 0x05, 0x06, 0x00},
 			wantByteLen: 4,
 		},
 	}
@@ -535,13 +536,71 @@ func TestParseVP9PayloadDescriptor_TruncatedPayloads(t *testing.T) {
 			truncated := fullPayload[:tc.length]
 			var desc PayloadDescriptor
 			err := ParseVP9PayloadDescriptor(truncated, &desc)
-			if err != nil {
+			if tc.length < 6 {
+				if !errors.Is(err, ErrTruncatedDescriptor) {
+					t.Fatalf("len=%d: got err=%v, want ErrTruncatedDescriptor", tc.length, err)
+				}
+			} else if err != nil {
 				t.Fatalf("unexpected error on truncated payload (len=%d): %v", tc.length, err)
 			}
 			if desc.ByteLength != tc.wantByteLen {
 				t.Fatalf("ByteLength: got %d, want %d", desc.ByteLength, tc.wantByteLen)
 			}
 		})
+	}
+}
+
+func TestParseVP9PayloadDescriptor_TruncatedOptionalFields(t *testing.T) {
+	for _, payload := range [][]byte{
+		{0x80},
+		{0x50},
+		{0x50, 0x03},
+		{0x02, 0x10, 0x01, 0xE0},
+		{0x02, 0x08},
+		{0x02, 0x08, 0x01},
+		{0x02, 0x08, 0x01, 0x04},
+	} {
+		var desc PayloadDescriptor
+		if err := ParseVP9PayloadDescriptor(payload, &desc); !errors.Is(err, ErrTruncatedDescriptor) {
+			t.Fatalf("payload=%x: got err=%v, want ErrTruncatedDescriptor", payload, err)
+		}
+	}
+}
+
+func TestParseVP9PayloadDescriptor_ScalabilityStructureResolutions(t *testing.T) {
+	payload := []byte{
+		0x02, 0x50,
+		0x01, 0xE0, 0x01, 0x0E,
+		0x03, 0xC0, 0x02, 0x1C,
+		0x07, 0x80, 0x04, 0x38,
+	}
+
+	var desc PayloadDescriptor
+	if err := ParseVP9PayloadDescriptor(payload, &desc); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if desc.SSPresent != 1 || desc.SSResolutionPresent != 1 {
+		t.Fatalf("SSPresent=%d SSResolutionPresent=%d, want 1/1", desc.SSPresent, desc.SSResolutionPresent)
+	}
+	if desc.SSNumLayers != 3 {
+		t.Fatalf("SSNumLayers: got %d, want 3", desc.SSNumLayers)
+	}
+	wantW := []uint16{480, 960, 1920}
+	wantH := []uint16{270, 540, 1080}
+	for i := range wantW {
+		if desc.SSWidths[i] != wantW[i] || desc.SSHeights[i] != wantH[i] {
+			t.Fatalf("layer %d: got %dx%d, want %dx%d", i, desc.SSWidths[i], desc.SSHeights[i], wantW[i], wantH[i])
+		}
+	}
+
+	if err := ParseVP9PayloadDescriptor([]byte{0x02, 0x40}, &desc); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if desc.SSNumLayers != 3 || desc.SSResolutionPresent != 0 {
+		t.Fatalf("Y=0: SSNumLayers=%d SSResolutionPresent=%d, want 3/0", desc.SSNumLayers, desc.SSResolutionPresent)
+	}
+	if desc.SSWidths != [MaxSSLayers]uint16{} || desc.SSHeights != [MaxSSLayers]uint16{} {
+		t.Fatalf("Y=0: got resolutions %v/%v, want zeroes", desc.SSWidths, desc.SSHeights)
 	}
 }
 

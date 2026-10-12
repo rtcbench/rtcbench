@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"sync"
+	"time"
 
 	"github.com/rtcbench/rtcbench/pkg/log"
 	"github.com/rtcbench/rtcbench/pkg/vp9"
@@ -23,6 +24,8 @@ type TrackHandlerOpts struct {
 	UserID             string
 	Logger             *log.Logger
 	SendPLI            func() // plugin-specific PLI sender
+
+	SampleInterval time.Duration
 }
 
 // HandleTrack is the shared OnTrack handler. It sets up RTCP PLI throttling,
@@ -43,6 +46,10 @@ func (m *Manager) HandleTrack(
 	if pps == 0 {
 		pps = DefaultPacketsPerSample
 	}
+	sampleInterval := opts.SampleInterval
+	if sampleInterval == 0 {
+		sampleInterval = DefaultSampleInterval
+	}
 
 	cfg := &Config{
 		PacketsPerSample:  pps,
@@ -50,6 +57,7 @@ func (m *Manager) HandleTrack(
 		TrackBufferSize:   DefaultTrackBufferSize,
 		StatsBufferSize:   opts.StatsBufferSize,
 		PacketCaptureDir:  opts.PacketCaptureDir,
+		SampleInterval:    sampleInterval,
 	}
 
 	var seg *vp9.IvfSegmenter

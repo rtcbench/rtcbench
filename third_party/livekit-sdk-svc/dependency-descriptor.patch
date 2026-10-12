@@ -1,0 +1,63 @@
+--- a/signalling/interfaces.go
++++ b/signalling/interfaces.go
+@@ -91,6 +91,9 @@
+ 
+ 	SettingEngineMutator func(*webrtc.SettingEngine)
+ 
++	// The publisher offers the dependency descriptor for video (see WithDependencyDescriptor).
++	DependencyDescriptor bool
++
+ 	// internal use
+ 	Codecs []webrtc.RTPCodecParameters
+ }
+--- a/room.go
++++ b/room.go
+@@ -133,6 +133,15 @@
+ 	}
+ }
+ 
++// WithDependencyDescriptor makes the publisher offer the dependency descriptor header
++// extension for video, as Chromium does; an SFU that finds it tracks and selects SVC layers
++// from it, so every video track published must then carry it.
++func WithDependencyDescriptor() ConnectOption {
++	return func(p *signalling.ConnectParams) {
++		p.DependencyDescriptor = true
++	}
++}
++
+ // WithInterceptors sets custom RTP interceptors for the connection.
+ func WithInterceptors(interceptors []interceptor.Factory) ConnectOption {
+ 	return func(p *signalling.ConnectParams) {
+--- a/engine.go
++++ b/engine.go
+@@ -350,6 +350,7 @@
+ 		IncludeDefaultInterceptors: e.connParams.IncludeDefaultInterceptors,
+ 		OnRTTUpdate:                e.setRTT,
+ 		IsSender:                   true,
++		DependencyDescriptor:       e.connParams.DependencyDescriptor,
+ 		SettingEngineMutator:       e.connParams.SettingEngineMutator,
+ 	}); err != nil {
+ 		return err
+--- a/transport.go
++++ b/transport.go
+@@ -79,6 +79,7 @@
+ 	IncludeDefaultInterceptors bool
+ 	OnRTTUpdate                func(rtt uint32)
+ 	IsSender                   bool
++	DependencyDescriptor       bool
+ 	SettingEngineMutator       func(*webrtc.SettingEngine)
+ }
+ 
+@@ -162,6 +163,12 @@
+ 	if err := m.RegisterHeaderExtension(sdesRtpStreamIdExtension, webrtc.RTPCodecTypeVideo); err != nil {
+ 		return nil, err
+ 	}
++	if params.IsSender && params.DependencyDescriptor {
++		ddExtension := webrtc.RTPHeaderExtensionCapability{URI: "https://aomediacodec.github.io/av1-rtp-spec/#dependency-descriptor-rtp-header-extension"}
++		if err := m.RegisterHeaderExtension(ddExtension, webrtc.RTPCodecTypeVideo); err != nil {
++			return nil, err
++		}
++	}
+ 	absCaptureTimeExtension := webrtc.RTPHeaderExtensionCapability{URI: absCaptureTimeURI}
+ 	if err := m.RegisterHeaderExtension(absCaptureTimeExtension, webrtc.RTPCodecTypeAudio); err != nil {
+ 		return nil, err

@@ -11,6 +11,8 @@ import (
 type ImpairmentProfile struct {
 	Name         string
 	BandwidthBps int
+	BurstBytes   int
+	QueueLatency time.Duration
 	BaseLatency  time.Duration
 	JitterStddev time.Duration
 	LossPercent  int

@@ -16,7 +16,7 @@ type SubFrame struct {
 //
 //	[frame_0][frame_1]...[frame_N][marker][size_0][size_1]...[size_N][marker]
 //
-// Marker byte: bits[7:5]=110, bits[4:2]=frames_minus_1, bits[1:0]=mag_minus_1
+// Marker byte: bits[7:5]=110, bits[4:3]=mag_minus_1, bits[2:0]=frames_minus_1
 func ParseSuperframe(data []byte) ([]SubFrame, error) {
 	if len(data) == 0 {
 		return nil, fmt.Errorf("vp9: empty superframe data")
@@ -29,8 +29,8 @@ func ParseSuperframe(data []byte) ([]SubFrame, error) {
 		return []SubFrame{{Data: data, Index: 0}}, nil
 	}
 
-	numFrames := int((marker>>2)&0x07) + 1
-	sizeBytes := int(marker&0x03) + 1
+	numFrames := int(marker&0x07) + 1
+	sizeBytes := int((marker>>3)&0x03) + 1
 	indexSize := 2 + numFrames*sizeBytes // two marker bytes + size fields
 
 	if indexSize > len(data) {

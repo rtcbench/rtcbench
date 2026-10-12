@@ -24,10 +24,10 @@ build:
 	docker build -t $(IMAGE) -f $(REPO_ROOT)/docker/bench/Dockerfile $(REPO_ROOT)
 
 build-web:
-	docker build -t rtcbench-jitsi-bench-web:latest $(REPO_ROOT)/plugin/jitsi/bench/web
-	docker build -t rtcbench-janus-web:latest $(REPO_ROOT)/plugin/janus/bench/web
-	docker build -t rtcbench-livekit-web:latest $(REPO_ROOT)/plugin/livekit/bench/web
-	docker build -t rtcbench-mediasoup-web:latest $(REPO_ROOT)/plugin/mediasoup/bench/web
+	docker build -t rtcbench-jitsi-bench-web:latest -f $(REPO_ROOT)/plugin/jitsi/bench/web/Dockerfile $(REPO_ROOT)
+	docker build -t rtcbench-janus-web:latest -f $(REPO_ROOT)/plugin/janus/bench/web/Dockerfile $(REPO_ROOT)
+	docker build -t rtcbench-livekit-web:latest -f $(REPO_ROOT)/plugin/livekit/bench/web/Dockerfile $(REPO_ROOT)
+	docker build -t rtcbench-mediasoup-web:latest -f $(REPO_ROOT)/plugin/mediasoup/bench/web/Dockerfile $(REPO_ROOT)
 
 build-rtcbench:
 	cd $(REPO_ROOT) && docker build -t rtcbench:latest .

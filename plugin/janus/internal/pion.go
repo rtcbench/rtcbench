@@ -3,6 +3,7 @@ package internal
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"github.com/pion/webrtc/v4"
 	"github.com/rtcbench/rtcbench/pkg/gcc"
@@ -19,10 +20,10 @@ func newAPI(clientIP string, impairment *pionutil.ImpairmentBinding, extra ...pi
 }
 
 // StartSimplePublisher creates a sendonly PeerConnection without SVC or GCC.
-func StartSimplePublisher(l *log.Logger, clientIP string, impairment *pionutil.ImpairmentBinding) (
+func StartSimplePublisher(l *log.Logger, clientIP string, impairment *pionutil.ImpairmentBinding, keyframeRequested *atomic.Bool) (
 	*webrtc.PeerConnection, *webrtc.TrackLocalStaticSample, string, error,
 ) {
-	api, err := newAPI(clientIP, impairment)
+	api, err := newAPI(clientIP, impairment, pionutil.WithKeyframeRequested(keyframeRequested))
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -36,9 +37,12 @@ func StartSimplePublisher(l *log.Logger, clientIP string, impairment *pionutil.I
 	if err != nil {
 		return nil, nil, "", fmt.Errorf("NewTrackLocalStaticSample: %w", err)
 	}
-	if _, err := pc.AddTrack(track); err != nil {
+	sender, err := pc.AddTrack(track)
+	if err != nil {
 		return nil, nil, "", fmt.Errorf("AddTrack: %w", err)
 	}
+
+	go pionutil.ReadSenderRTCP(sender)
 
 	offer, err := pc.CreateOffer(nil)
 	if err != nil {
@@ -60,14 +64,17 @@ func StartPionPublisher(
 	clientIP string,
 	initialBitrateBps int,
 	impairment *pionutil.ImpairmentBinding,
+	keyframeRequested *atomic.Bool,
+	padding *gcc.Padding,
 ) (*webrtc.PeerConnection, *webrtc.TrackLocalStaticRTP, func() int, string, error) {
-	factories, getBitrate, err := gcc.SenderFactories(initialBitrateBps)
+	factories, getBitrate, err := gcc.SenderFactories(initialBitrateBps, gcc.MaxBitrateFor(initialBitrateBps), padding)
 	if err != nil {
 		return nil, nil, nil, "", fmt.Errorf("build interceptors: %w", err)
 	}
 
 	api, err := newAPI(clientIP, impairment,
-		pionutil.WithAPIOption(webrtc.WithInterceptorRegistry(gcc.BuildRegistry(factories))),
+		pionutil.WithInterceptors(factories),
+		pionutil.WithKeyframeRequested(keyframeRequested),
 	)
 	if err != nil {
 		return nil, nil, nil, "", err
@@ -83,9 +90,12 @@ func StartPionPublisher(
 	if err != nil {
 		return nil, nil, nil, "", fmt.Errorf("NewTrackLocalStaticRTP: %w", err)
 	}
-	if _, err := pc.AddTrack(track); err != nil {
+	sender, err := pc.AddTrack(track)
+	if err != nil {
 		return nil, nil, nil, "", fmt.Errorf("AddTrack: %w", err)
 	}
+
+	go pionutil.ReadSenderRTCP(sender)
 
 	offer, err := pc.CreateOffer(nil)
 	if err != nil {
@@ -99,23 +109,15 @@ func StartPionPublisher(
 	return pc, track, getBitrate, pc.LocalDescription().SDP, nil
 }
 
-// StartPionSubscriber creates a PeerConnection in recvonly mode, sets the
-// Janus offer as the remote description, and returns the PC and answer SDP.
-// The caller is responsible for setting pc.OnTrack before media flows.
-func StartPionSubscriber(
-	l *log.Logger,
-	clientIP string,
-	janusOfferSDP string,
-	impairment *pionutil.ImpairmentBinding,
-) (*webrtc.PeerConnection, string, error) {
+func NewSubscriber(l *log.Logger, clientIP string, impairment *pionutil.ImpairmentBinding) (*webrtc.PeerConnection, error) {
 	api, err := newAPI(clientIP, impairment)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 
 	pc, err := api.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
-		return nil, "", fmt.Errorf("NewPeerConnection: %w", err)
+		return nil, fmt.Errorf("NewPeerConnection: %w", err)
 	}
 	pionutil.RegisterLoggingCallbacks(l, pc)
 
@@ -123,25 +125,28 @@ func StartPionSubscriber(
 		webrtc.RTPCodecTypeVideo,
 		webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly},
 	); err != nil {
-		return nil, "", fmt.Errorf("AddTransceiver: %w", err)
+		return nil, fmt.Errorf("AddTransceiver: %w", err)
 	}
 
-	remote := webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: janusOfferSDP}
+	return pc, nil
+}
+
+func AnswerSubscriber(pc *webrtc.PeerConnection, offer string) (string, error) {
+	remote := webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offer}
 	if err := pc.SetRemoteDescription(remote); err != nil {
-		return nil, "", fmt.Errorf("SetRemoteDescription: %w", err)
+		return "", fmt.Errorf("SetRemoteDescription: %w", err)
 	}
 
 	answer, err := pc.CreateAnswer(nil)
 	if err != nil {
-		return nil, "", fmt.Errorf("CreateAnswer: %w", err)
+		return "", fmt.Errorf("CreateAnswer: %w", err)
 	}
 	// Ensure we're the DTLS client (active), not actpass.
 	answer.SDP = strings.Replace(answer.SDP, "a=setup:actpass", "a=setup:active", 1)
 
 	if err := pc.SetLocalDescription(answer); err != nil {
-		return nil, "", fmt.Errorf("SetLocalDescription: %w", err)
+		return "", fmt.Errorf("SetLocalDescription: %w", err)
 	}
 
-	l.Infof("[pion] subscriber answer SDP ready")
-	return pc, pc.LocalDescription().SDP, nil
+	return pc.LocalDescription().SDP, nil
 }

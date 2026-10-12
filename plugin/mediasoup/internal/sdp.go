@@ -206,6 +206,12 @@ func ExtractRtpParameters(offerSDP string, routerCaps RtpCapabilities) RtpParame
 		Mid: mid,
 	}
 
+	// mediasoup drops RTX it was not told about, which carries retransmissions and padding.
+	if rtxSSRC, rtxPT := extractRTX(offerSDP, pt); rtxSSRC != 0 && rtxPT != 0 {
+		params.Codecs = append(params.Codecs, RtpCodecParameters{MimeType: "video/rtx", PayloadType: rtxPT, ClockRate: 90000, Parameters: map[string]any{"apt": pt}})
+		params.Encodings[0].RTX = &RtxMapping{SSRC: rtxSSRC}
+	}
+
 	// Map header extensions from offer to router-supported ones.
 	offerExts := extractExtmaps(offerSDP)
 	for _, ext := range routerCaps.HeaderExtensions {
@@ -226,6 +232,20 @@ func ExtractRtpParameters(offerSDP string, routerCaps RtpCapabilities) RtpParame
 // ---------------------------------------------------------------------------
 // internal helpers
 // ---------------------------------------------------------------------------
+
+func extractRTX(sdp string, pt int) (ssrc uint32, rtxPT int) {
+	for _, line := range strings.Split(sdp, "\n") {
+		var media, rtx uint32
+		if n, _ := fmt.Sscanf(strings.TrimSpace(line), "a=ssrc-group:FID %d %d", &media, &rtx); n == 2 {
+			ssrc = rtx
+		}
+		var p, apt int
+		if n, _ := fmt.Sscanf(strings.TrimSpace(line), "a=fmtp:%d apt=%d", &p, &apt); n == 2 && apt == pt {
+			rtxPT = p
+		}
+	}
+	return ssrc, rtxPT
+}
 
 func writeTransportAttrs(sb *strings.Builder, t TransportOptions, mid, direction, setup string) {
 	sb.WriteString(fmt.Sprintf("a=ice-ufrag:%s\r\n", t.IceParameters.UsernameFragment))

@@ -38,8 +38,7 @@ func TestParseSuperframe_NotSuperframe(t *testing.T) {
 // sizeBytes is 1-4 (bytes per size field in the index).
 func buildSuperframe(subFrames [][]byte, sizeBytes int) []byte {
 	numFrames := len(subFrames)
-	// marker: 110 | (numFrames-1) << 2 | (sizeBytes-1)
-	marker := byte(0xC0) | byte((numFrames-1)<<2) | byte(sizeBytes-1)
+	marker := byte(0xC0) | byte((sizeBytes-1)<<3) | byte(numFrames-1)
 
 	var buf []byte
 	for _, f := range subFrames {
@@ -91,7 +90,8 @@ func TestParseSuperframe_ThreeFrames(t *testing.T) {
 	frame1 := []byte{0xBB, 0xCC}
 	frame2 := []byte{0xDD, 0xEE, 0xFF}
 
-	data := buildSuperframe([][]byte{frame0, frame1, frame2}, 1)
+	// Literal standard index: three frames, one byte per size (0xc2).
+	data := []byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0xC2, 1, 2, 3, 0xC2}
 
 	frames, err := ParseSuperframe(data)
 	if err != nil {
@@ -134,8 +134,8 @@ func TestParseSuperframe_TwoByteFrameSizes(t *testing.T) {
 
 func TestParseSuperframe_MarkerMismatch(t *testing.T) {
 	// Construct data where last byte looks like a marker but opening marker doesn't match
-	data := []byte{0x01, 0x02, 0xFF, 0x02, 0xC4} // 0xC4 = marker for 2 frames, 1-byte sizes
-	// The opening marker position would be at data[5 - (2+2*1)] = data[0] = 0x01 != 0xC4
+	data := []byte{0x01, 0x02, 0xFF, 0x02, 0xC1} // 0xC1 = marker for 2 frames, 1-byte sizes
+	// The opening marker position would be at data[5 - (2+2*1)] = data[1] = 0x02 != 0xC1
 	frames, err := ParseSuperframe(data)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)

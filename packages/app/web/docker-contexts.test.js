@@ -23,6 +23,8 @@ it("packages every Docker build context as a standalone UI asset", async () => {
         await readFile(join(dir, `docker-${plugin}.json`), "utf8"),
       );
       expect(files[`${plugin}/Dockerfile`]).toContain("FROM ");
+      if (plugin === "livekit")
+        expect(files["livekit/feedback-dedup.patch"]).toContain("TestDedup");
       for (const [path, content] of Object.entries(files)) {
         expect(path.startsWith(`${plugin}/`)).toBe(true);
         expect(content).toBe(

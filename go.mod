@@ -116,4 +116,9 @@ require (
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
 
-replace github.com/livekit/server-sdk-go/v2 => github.com/ioqr/livekit-sdk-svc/v2 v2.16.2-0.20260415030250-d9cadcc76d4a
+// Written by third_party/livekit-sdk-svc/prepare.sh (make runs it): the SVC fork
+// v2.16.2-0.20260415030250-d9cadcc76d4a with dependency-descriptor.patch.
+replace github.com/livekit/server-sdk-go/v2 => ./third_party/livekit-sdk-svc/src
+
+// Written by third_party/pion-webrtc/prepare.sh (make runs it): v4.2.6 with rtx-rtcp.patch.
+replace github.com/pion/webrtc/v4 => ./third_party/pion-webrtc/src

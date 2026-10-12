@@ -1,12 +1,49 @@
 package viewer
 
 import (
+	"errors"
+	"io"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/pion/interceptor"
+	"github.com/pion/webrtc/v4"
 	"github.com/rtcbench/rtcbench/pkg/log"
 	"github.com/rtcbench/rtcbench/pkg/vp9_stats"
 )
+
+type endedTrack struct {
+	err   error
+	reads int
+	done  chan struct{}
+}
+
+func (t *endedTrack) SSRC() webrtc.SSRC               { return 1 }
+func (t *endedTrack) RtxSSRC() webrtc.SSRC            { return 0 }
+func (t *endedTrack) SetReadDeadline(time.Time) error { return nil }
+
+func (t *endedTrack) Read([]byte) (int, interceptor.Attributes, error) {
+	t.reads++
+	if t.reads == 2 {
+		close(t.done)
+	}
+	return 0, nil, t.err
+}
+
+func TestViewerStopsReadingEndedTrack(t *testing.T) {
+	for _, readErr := range []error{io.EOF, errors.New("transport closed")} {
+		track := &endedTrack{err: readErr, done: make(chan struct{})}
+		v := &Viewer{track: track, config: validConfig(), pub: vp9_stats.NewPublisher(nil)}
+		err := v.run(track.done)
+		if track.reads != 1 {
+			t.Fatalf("read ended track %d times", track.reads)
+		}
+		if readErr == io.EOF && err != nil || readErr != io.EOF && !errors.Is(err, readErr) {
+			t.Fatalf("run returned %v for %v", err, readErr)
+		}
+	}
+}
 
 func validConfig() Config {
 	return Config{
@@ -119,7 +156,6 @@ func TestConfig_verify_StatsBufferSize(t *testing.T) {
 	}
 }
 
-
 func TestNewManager(t *testing.T) {
 	ch := make(chan vp9_stats.VideoQualitySample, 1)
 	m := NewManager(ch, log.NewRegistry(nil, nil).NewLogger("test", ""))
@@ -137,6 +173,21 @@ func TestNewManager_SizeZero(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		if got := m.Size(); got != 0 {
 			t.Fatalf("call %d: expected Size() == 0, got %d", i, got)
+		}
+	}
+}
+
+func TestConfig_verify_SampleInterval(t *testing.T) {
+	for _, interval := range []time.Duration{-time.Nanosecond, 0, time.Second} {
+		c := validConfig()
+		c.SampleInterval = interval
+		err := c.verify()
+		if interval < 0 {
+			if err == nil || !strings.Contains(err.Error(), "SampleInterval") {
+				t.Fatalf("interval %v: expected SampleInterval error, got %v", interval, err)
+			}
+		} else if err != nil {
+			t.Fatalf("interval %v: %v", interval, err)
 		}
 	}
 }

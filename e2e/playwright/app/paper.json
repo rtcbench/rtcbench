@@ -1,0 +1,22 @@
+{
+  "paper": "https://doi.org/10.1145/3767308.3835424",
+  "video": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 25,
+    "codec": "vp9",
+    "bitrateMbps": 3.0
+  },
+  "participantsPerRoom": 20,
+  "conferenceCounts": [1, 5, 10, 15, 20],
+  "platforms": ["livekit", "mediasoup", "jitsi"],
+  "warmupSeconds": 90,
+  "measurementSeconds": 300,
+  "assumptions": {
+    "timing": "Existing bench defaults; scalability timing is not specified in the paper",
+    "cameras": "All participants publish and subscribe, as explicitly described for Figure 9; applied to Figure 12",
+    "quality": "99% full-quality participants is an additional user requirement, not a paper-defined threshold",
+    "hardware": "Dedicated Vultr VMs; not the paper's 20-core CloudLab bare-metal hosts",
+    "janus": "Additional platform, not evaluated in this paper"
+  }
+}

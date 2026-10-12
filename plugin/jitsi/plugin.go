@@ -77,6 +77,8 @@ func pionProfileFromCore(c *rtcbench.ImpairmentProfile) *pionutil.ImpairmentProf
 	return &pionutil.ImpairmentProfile{
 		Name:         c.Name,
 		BandwidthBps: c.BandwidthBps,
+		BurstBytes:   c.BurstBytes,
+		QueueLatency: c.QueueLatency,
 		BaseLatency:  c.BaseLatency,
 		JitterStddev: c.JitterStddev,
 		LossPercent:  c.LossPercent,
@@ -105,14 +107,16 @@ func (p *participant) JoinRoom(ctx context.Context, req *rtcbench.JoinRequest) e
 	}
 	p.mu.Unlock()
 
-	if p.role != rtcbench.Viewer && p.role != rtcbench.Sender {
+	if p.role != rtcbench.Viewer && p.role != rtcbench.Sender && p.role != rtcbench.Both {
 		return rtcbench.ErrUnsupportedRole
 	}
 
 	var src ivfpkg.FrameSource
 	var cameraPaths []string
-	if p.role == rtcbench.Sender && p.plugin.cameras != nil {
-		src = p.plugin.cameras.NewSource()
+	if p.plugin.cameras != nil {
+		if p.role != rtcbench.Viewer {
+			src = p.plugin.cameras.NewSource()
+		}
 		cameraPaths = p.plugin.cameras.Paths()
 	}
 
@@ -122,7 +126,7 @@ func (p *participant) JoinRoom(ctx context.Context, req *rtcbench.JoinRequest) e
 	}
 
 	var rttCancel context.CancelFunc
-	if p.role == rtcbench.Viewer && p.plugin.observeReceiverRTT != nil {
+	if p.role != rtcbench.Sender && p.plugin.observeReceiverRTT != nil {
 		rttCtx, cancel := context.WithCancel(context.Background())
 		rttCancel = cancel
 		go pionutil.PollPeerConnectionRTT(
@@ -151,7 +155,7 @@ func (p *participant) PublishVideo(ctx context.Context, req *rtcbench.PublishVid
 	role := p.role
 	p.mu.Unlock()
 
-	if role != rtcbench.Sender {
+	if role != rtcbench.Sender && role != rtcbench.Both {
 		return rtcbench.ErrUnsupportedCapability
 	}
 	if session == nil {
@@ -166,7 +170,7 @@ func (p *participant) UnpublishVideo(ctx context.Context, req *rtcbench.Unpublis
 	role := p.role
 	p.mu.Unlock()
 
-	if role != rtcbench.Sender {
+	if role != rtcbench.Sender && role != rtcbench.Both {
 		return rtcbench.ErrUnsupportedCapability
 	}
 	if session == nil {

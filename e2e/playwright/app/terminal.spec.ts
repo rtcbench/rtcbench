@@ -1,4 +1,4 @@
-import { test, expect } from "./fixtures";
+import { test, expect, tabAction } from "./fixtures";
 
 test("disabled terminals retry once then explain the required setting", async ({
   page,
@@ -48,6 +48,42 @@ test("first terminal opens below and the split survives a reload", async ({
   await expect(page.getByRole("tabpanel")).toHaveCount(2);
 });
 
+test("disconnected terminal has its reconnect button beside close and hides it while retrying", async ({
+  page,
+}) => {
+  await page.route(/\/api\/v1\/terminal(?:\?.*)?$/, (route) =>
+    route.fulfill({
+      status: 403,
+      json: { error: "terminal.server is disabled" },
+    }),
+  );
+  await page.goto("terminal");
+  const tab = page.getByRole("tab", { name: "Terminal", exact: true });
+  const reconnect = page.getByRole("button", {
+    name: "Reconnect Terminal",
+    exact: true,
+  });
+  await expect(reconnect).toBeVisible();
+  const close = page.getByRole("button", {
+    name: "Close Terminal",
+    exact: true,
+  });
+  const [left, right] = await Promise.all([
+    reconnect.boundingBox(),
+    close.boundingBox(),
+  ]);
+  expect(left!.x + left!.width).toBeLessThanOrEqual(right!.x + 1);
+  expect(
+    Math.abs(left!.y + left!.height / 2 - right!.y - right!.height / 2),
+  ).toBeLessThan(1);
+  await reconnect.click();
+  await expect(reconnect).toHaveCount(0);
+  await expect(reconnect).toBeVisible();
+  await tabAction(tab, "Refresh tab");
+  await expect(reconnect).toHaveCount(0);
+  await expect(reconnect).toBeVisible();
+});
+
 for (const kind of ["server", "instances", "deployments"] as const) {
   test(`${kind} terminal executes input over the authenticated WebSocket`, async ({
     page,
@@ -90,8 +126,14 @@ for (const kind of ["server", "instances", "deployments"] as const) {
     await page.keyboard.press("Enter");
     await expect.poll(() => output).toContain("RTCBENCH_E2E");
     await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /^Reconnect / })).toHaveCount(
+      0,
+    );
     const before = connections;
-    await page.getByRole("button", { name: /^Reconnect / }).click();
+    await tabAction(
+      page.getByRole("tab", { selected: true }).last(),
+      "Refresh tab",
+    );
     await expect.poll(() => connections).toBe(before + 1);
     await expect(
       page.getByRole("status").filter({ hasText: /^Connected$/ }),

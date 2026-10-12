@@ -5,6 +5,8 @@ Session-scoped infrastructure fixtures start Docker Compose stacks once and
 tear them down at the end of the session. The rtcbench binary runs as a
 per-test Docker container (see helpers.rtcbench_run).
 """
+import os
+import shutil
 import subprocess
 
 import pytest
@@ -165,22 +167,19 @@ def test_video_dir_1mbps(tmp_path_factory, ensure_docker_images):
 # ---------------------------------------------------------------------------
 
 @pytest.fixture(scope="session")
-def test_svc_video_dir(tmp_path_factory, test_video_dir):
-    """
-    Generate a 3-layer SVC VP9/IVF test video from the single-layer test video.
-    Uses the ivf-svc tool baked into the rtcbench Docker image.
-    Returns the host directory containing a single test.ivf (3-layer superframe).
-    """
+def test_svc_video_dir(tmp_path_factory, request):
+    """Use real VP9 SVC, supplied explicitly or encoded with libvpx's SVC example."""
     d = tmp_path_factory.mktemp("test-videos-svc")
+    if source := os.environ.get("RTCBENCH_SVC_IVF"):
+        shutil.copyfile(source, d / "test.ivf")
+        return d
+    test_video_dir = request.getfixturevalue("test_video_dir")
     subprocess.run(
         [
-            "docker", "run", "--rm",
-            "--entrypoint", "ivf-svc",
-            "-v", f"{test_video_dir}:/input:ro",
-            "-v", f"{d}:/output",
-            "rtcbench:latest",
-            "-layers", "3",
-            "/input/test.ivf", "/output/test.ivf",
+            "docker", "run", "--rm", "--entrypoint", "bash",
+            "-v", f"{test_video_dir}:/input:ro", "-v", f"{d}:/output",
+            "rtcbench:latest", "/usr/local/bin/generate-svc-ivf.sh",
+            "/input/test.ivf", "/output/test.ivf", "25", "3500", "/output/ladder",
         ],
         check=True,
     )

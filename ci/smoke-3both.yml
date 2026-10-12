@@ -9,9 +9,6 @@ spec:
     usersPerRoom: 3
     totalRooms: 1
     cameras:
-      # Mixed-role full conference: every participant publishes AND subscribes.
-      # perRoom == usersPerRoom + mixedRole:true => all 3 users are role "both".
-      # Each both-participant receives the other 2 => 6 viewer stat streams.
       perRoom: 3
       mixedRole: true
       fileType: ivf
