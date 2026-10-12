@@ -71,7 +71,7 @@ func TestControlLoopCapSchedule(t *testing.T) {
 		}
 	}
 	if serverIP == "" {
-		t.Fatal("control-loop test requires a local IPv4 interface")
+		t.Skip("control-loop test requires a local IPv4 interface")
 	}
 	router, err := pionutil.NewImpairmentRouter(serverIP, 0)
 	if err != nil {

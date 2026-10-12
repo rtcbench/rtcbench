@@ -63,6 +63,7 @@ type BandwidthEstimator struct {
 	state                      string
 	lastControl, lastDecrease  time.Time
 	capacity                   float64
+	normalSince                time.Time
 	rtt                        time.Duration
 	hasRTT                     bool
 	lastAck                    time.Time
@@ -201,6 +202,25 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 			header.SequenceNumber = nextRTX
 			nextRTX++
 		}
+
+		if raw := header.GetExtension(extID); extID != 0 && len(raw) == 2 {
+			seq := e.nextTransport
+			e.nextTransport++
+			binary.BigEndian.PutUint16(raw, seq)
+			size := header.MarshalSize() + len(payload) + int(header.PaddingSize)
+			packet := sentPacket{sent: now, size: size}
+			e.history[seq] = packet
+		}
+		e.mu.Unlock()
+		n, err := writer.Write(header, payload, attrs)
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if err != nil || n == 0 {
+			if raw := header.GetExtension(extID); extID != 0 && len(raw) == 2 {
+				delete(e.history, binary.BigEndian.Uint16(raw))
+			}
+			return n, err
+		}
 		if !repair && !padding && !header.Padding {
 			mediaHistory[int(header.SequenceNumber)%len(mediaHistory)] = mediaPacket{sequence: header.SequenceNumber, timestamp: header.Timestamp, valid: true}
 			// Chromium's kRecentLargePacket: replace when not 100 bytes smaller, or older than 2^13 packets.
@@ -213,15 +233,10 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 				large = &rtp.Packet{Header: header.Clone(), Payload: append([]byte(nil), payload...)}
 			}
 		}
-		if raw := header.GetExtension(extID); extID != 0 && len(raw) == 2 {
-			seq := e.nextTransport
-			e.nextTransport++
-			binary.BigEndian.PutUint16(raw, seq)
-			size := header.MarshalSize() + len(payload) + int(header.PaddingSize)
-			packet := sentPacket{sent: now, size: size}
-			e.sent = append(e.sent, ratePoint{now.Sub(e.epoch).Microseconds(), size})
-			e.sent, e.sentRate = windowRate(e.sent, now.Sub(e.epoch).Microseconds())
-			e.history[seq] = packet
+		if extID != 0 {
+			at := e.now().Sub(e.epoch).Microseconds()
+			e.sent = append(e.sent, ratePoint{at, size})
+			e.sent, e.sentRate = windowRate(e.sent, at)
 		}
 		if repair {
 			e.repaired += size
@@ -229,15 +244,11 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 		} else if !padding && !header.Padding {
 			e.mediaBytes += int64(size)
 		}
-		e.mu.Unlock()
-		n, err := writer.Write(header, payload, attrs)
-		if repair && knownOriginal && err == nil {
-			e.mu.Lock()
+		if repair && knownOriginal {
 			p := &mediaHistory[int(originalSequence)%len(mediaHistory)]
 			if p.sequence == originalSequence && p.timestamp == header.Timestamp {
 				p.lastRepair = now
 			}
-			e.mu.Unlock()
 		}
 		return n, err
 	}
@@ -253,7 +264,7 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 			e.mu.Unlock()
 			sent := 0
 			for _, p := range packets {
-				if _, err := write(&p.Header, p.Payload, interceptor.Attributes{paddingKey{}: true}); err != nil {
+				if n, err := write(&p.Header, p.Payload, interceptor.Attributes{paddingKey{}: true}); err != nil || n == 0 {
 					break
 				}
 				sent += p.Header.MarshalSize() + len(p.Payload) + int(p.Header.PaddingSize)
@@ -271,7 +282,7 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 
 // paddingPackets follows Chromium's RTPSender::GeneratePadding for video with RTX: copies of the most
 // recent large media packet while at least 50 bytes are wanted and the overshoot stays within 3x,
-// then full 255-byte padding-only packets (rtp_sender.h kMaxPaddingLength).
+// then full 224-byte padding-only packets (rtp_sender.cc kMaxPaddingLength)
 func paddingPackets(large *rtp.Packet, ssrc uint32, payloadType uint8, target int) []*rtp.Packet {
 	var packets []*rtp.Packet
 	left := target
@@ -287,9 +298,9 @@ func paddingPackets(large *rtp.Packet, ssrc uint32, payloadType uint8, target in
 	for left > 0 {
 		header := large.Header.Clone()
 		header.SSRC, header.PayloadType, header.Marker = ssrc, payloadType, false
-		header.Padding, header.PaddingSize = true, 255
+		header.Padding, header.PaddingSize = true, 224
 		packets = append(packets, &rtp.Packet{Header: header})
-		left -= min(left, 255)
+		left -= min(left, 224)
 	}
 	return packets
 }
@@ -436,6 +447,7 @@ func (e *BandwidthEstimator) feedback(now time.Time, fb *rtcp.TransportLayerCC) 
 	}
 	arrival := ref * 64_000
 	deltaIndex := 0
+	var feedbackRTT time.Duration
 	for i, status := range statuses {
 		if status == 1 || status == 2 {
 			arrival += fb.RecvDeltas[deltaIndex].Delta
@@ -470,9 +482,12 @@ func (e *BandwidthEstimator) feedback(now time.Time, fb *rtcp.TransportLayerCC) 
 		}
 		e.received = append(e.received, ratePoint{arrival, packet.size})
 		e.addArrival(packet.sent.Sub(e.epoch).Microseconds(), arrival)
-		if age := now.Sub(packet.sent); !e.hasRTT && age > 0 && age < e.rtt {
-			e.rtt = max(age, 10*time.Millisecond)
+		if age := now.Sub(packet.sent); age > 0 && (feedbackRTT == 0 || age < feedbackRTT) {
+			feedbackRTT = age
 		}
+	}
+	if !e.hasRTT && feedbackRTT > 0 {
+		e.rtt = max((3*e.rtt+feedbackRTT)/4, 10*time.Millisecond)
 	}
 	return nil
 }
@@ -511,6 +526,10 @@ func (e *BandwidthEstimator) update(now time.Time) {
 		e.lossStart = now
 		freshLoss = true
 	}
+	if e.usage != "normal" || e.loss > .1 || e.sentRate < .7*e.target {
+		e.normalSince = time.Time{}
+	}
+
 	if freshLoss && e.loss > .1 {
 		e.target *= 1 - .5*e.loss
 		if !e.lastAck.IsZero() && now.Sub(e.lastAck) <= 500*time.Millisecond {
@@ -534,11 +553,13 @@ func (e *BandwidthEstimator) update(now time.Time) {
 		e.state, e.lastDecrease = "decrease", now
 
 	} else if e.usage == "normal" && e.sentRate >= .7*e.target {
+		if e.normalSince.IsZero() {
+			e.normalSince = now
+		}
 		// Chromium 149 skips the classic 2%/10% loss branch once LossBasedBweV2 is ready
 		// (send_side_bandwidth_estimation.cc), so moderate loss does not hold the delay-based increase.
-		// Chromium forgets the link capacity once throughput exceeds it by three deviations
-		// (aimd_rate_control.cc, link_capacity_estimator.cc; deviation at its 0.4 floor).
-		if e.capacity > 0 && e.throughput > e.capacity+3000*math.Sqrt(.4*e.capacity/1000) {
+		// Sustained normal delivery also lets us probe beyond a stale capacity estimate
+		if e.capacity > 0 && (e.throughput > e.capacity+3000*math.Sqrt(.4*e.capacity/1000) || now.Sub(e.normalSince) >= 5*time.Second) {
 			e.capacity = 0
 		}
 		growth := max(e.target*(math.Pow(1.08, delta)-1), 1000)

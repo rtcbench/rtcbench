@@ -18,6 +18,7 @@ type repairedStream struct {
 	latest  uint16
 	seen    bool
 	packets map[uint16]time.Time
+	swept   time.Time
 }
 
 type nackRepairInterceptor struct {
@@ -53,11 +54,14 @@ func ObserveNACKRepair(attrs interceptor.Attributes, ssrc uint32, sequence uint1
 		stream.latest, stream.seen = sequence, true
 	}
 	now := time.Now()
-	for seq, repaired := range stream.packets {
-		age := uint16(stream.latest - seq)
-		if now.Sub(repaired) > 2*time.Second || (age > 1024 && age < 0x8000) {
-			delete(stream.packets, seq)
+	if now.Sub(stream.swept) >= 200*time.Millisecond {
+		for seq, repaired := range stream.packets {
+			age := uint16(stream.latest - seq)
+			if now.Sub(repaired) > 2*time.Second || (age > 1024 && age < 0x8000) {
+				delete(stream.packets, seq)
+			}
 		}
+		stream.swept = now
 	}
 	if _, repaired := attrs[webrtc.AttributeRtxSsrc]; !repaired {
 		return

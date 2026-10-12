@@ -1,8 +1,7 @@
 diff --git a/rtpsender.go b/rtpsender.go
-index 93696b1..09b2558 100644
 --- a/rtpsender.go
 +++ b/rtpsender.go
-@@ -312,7 +312,11 @@ func (r *RTPSender) Send(parameters RTPSendParameters) error {
+@@ -312,7 +312,11 @@
  
  	for idx := range r.trackEncodings {
  		trackEncoding := r.trackEncodings[idx]
@@ -16,10 +15,9 @@ index 93696b1..09b2558 100644
  		rtpParameters := r.api.mediaEngine.getRTPParametersByKind(
  			trackEncoding.track.Kind(),
 diff --git a/srtp_writer_future.go b/srtp_writer_future.go
-index fea0ad3..3e82e39 100644
 --- a/srtp_writer_future.go
 +++ b/srtp_writer_future.go
-@@ -8,6 +8,7 @@ package webrtc
+@@ -8,23 +8,36 @@
  
  import (
  	"io"
@@ -27,7 +25,14 @@ index fea0ad3..3e82e39 100644
  	"sync"
  	"sync/atomic"
  	"time"
-@@ -20,13 +21,23 @@ import (
+ 
++	"github.com/pion/rtcp"
+ 	"github.com/pion/rtp"
+ 	"github.com/pion/srtp/v3"
++	"github.com/pion/transport/v4/deadline"
+ )
+ 
+ // srtpWriterFuture blocks Read/Write calls until
  // the SRTP Session is available.
  type srtpWriterFuture struct {
  	ssrc           SSRC
@@ -36,22 +41,20 @@ index fea0ad3..3e82e39 100644
  	rtcpReadStream atomic.Value // *srtp.ReadStreamSRTCP
 +	rtxReadStream  atomic.Value // *srtp.ReadStreamSRTCP
 +	rtcpReads      atomic.Value // chan rtcpRead, set when RTCP is also read for rtxSSRC
-+	readDeadline   atomic.Value // time.Time
++	readDeadline   atomic.Pointer[deadline.Deadline]
  	rtpWriteStream atomic.Value // *srtp.WriteStreamSRTP
 +	done           chan struct{}
  	mu             sync.Mutex
  	closed         bool
- }
- 
++}
++
 +type rtcpRead struct {
 +	data []byte
 +	err  error
-+}
-+
+ }
+ 
  func (s *srtpWriterFuture) init(returnWhenNoSRTP bool) error { //nolint:cyclop
- 	if returnWhenNoSRTP {
- 		select {
-@@ -50,6 +61,9 @@ func (s *srtpWriterFuture) init(returnWhenNoSRTP bool) error { //nolint:cyclop
+@@ -50,25 +63,61 @@
  	if s.closed {
  		return io.ErrClosedPipe
  	}
@@ -61,14 +64,37 @@ index fea0ad3..3e82e39 100644
  
  	srtcpSession, err := s.rtpSender.transport.getSRTCPSession()
  	if err != nil {
-@@ -61,6 +75,35 @@ func (s *srtpWriterFuture) init(returnWhenNoSRTP bool) error { //nolint:cyclop
  		return err
  	}
  
-+	// Transport feedback may name the RTX SSRC as its media source, so read RTCP for it too.
++	srtpSession, err := s.rtpSender.transport.getSRTPSession()
++	if err != nil {
++		return err
++	}
++
++	rtpWriteStream, err := srtpSession.OpenWriteStream()
++	if err != nil {
++		return err
++	}
++
+ 	rtcpReadStream, err := srtcpSession.OpenReadStream(uint32(s.ssrc))
+ 	if err != nil {
+ 		return err
+ 	}
+ 
+-	srtpSession, err := s.rtpSender.transport.getSRTPSession()
+-	if err != nil {
+-		return err
+-	}
+-
+-	rtpWriteStream, err := srtpSession.OpenWriteStream()
+-	if err != nil {
+-		return err
++	// Transport feedback may name the RTX SSRC as its media source
 +	if s.rtxSSRC != 0 {
 +		rtxReadStream, err := srtcpSession.OpenReadStream(uint32(s.rtxSSRC))
 +		if err != nil {
++			_ = rtcpReadStream.Close()
 +			return err
 +		}
 +		s.rtxReadStream.Store(rtxReadStream)
@@ -80,6 +106,9 @@ index fea0ad3..3e82e39 100644
 +				buf := make([]byte, mtu)
 +				for {
 +					n, err := stream.Read(buf)
++					if stream == rtxReadStream && err == nil && s.includesMediaSSRC(buf[:n]) {
++						continue
++					}
 +					select {
 +					case reads <- rtcpRead{append([]byte(nil), buf[:n]...), err}:
 +					case <-s.done:
@@ -92,12 +121,10 @@ index fea0ad3..3e82e39 100644
 +			}()
 +		}
 +		s.rtcpReads.Store(reads)
-+	}
-+
- 	srtpSession, err := s.rtpSender.transport.getSRTPSession()
- 	if err != nil {
- 		return err
-@@ -86,6 +129,12 @@ func (s *srtpWriterFuture) Close() error {
+ 	}
+ 
+ 	s.rtcpReadStream.Store(rtcpReadStream)
+@@ -86,6 +135,12 @@
  	}
  	s.closed = true
  
@@ -110,17 +137,31 @@ index fea0ad3..3e82e39 100644
  	if value, ok := s.rtcpReadStream.Load().(*srtp.ReadStreamSRTCP); ok {
  		return value.Close()
  	}
-@@ -93,8 +142,32 @@ func (s *srtpWriterFuture) Close() error {
+@@ -93,8 +148,46 @@
  	return nil
  }
  
-+func (s *srtpWriterFuture) readMerged(reads chan rtcpRead, b []byte) (int, error) {
-+	var timeout <-chan time.Time
-+	if deadline, ok := s.readDeadline.Load().(time.Time); ok && !deadline.IsZero() {
-+		timer := time.NewTimer(time.Until(deadline))
-+		defer timer.Stop()
-+		timeout = timer.C
++func (s *srtpWriterFuture) includesMediaSSRC(data []byte) bool {
++	packets, _ := rtcp.Unmarshal(data)
++	for _, packet := range packets {
++		for _, ssrc := range packet.DestinationSSRC() {
++			if ssrc == uint32(s.ssrc) {
++				return true
++			}
++		}
 +	}
++	return false
++}
++
++func (s *srtpWriterFuture) deadline() *deadline.Deadline {
++	if d := s.readDeadline.Load(); d != nil {
++		return d
++	}
++	s.readDeadline.CompareAndSwap(nil, deadline.New())
++	return s.readDeadline.Load()
++}
++
++func (s *srtpWriterFuture) readMerged(reads chan rtcpRead, b []byte) (int, error) {
 +	select {
 +	case read := <-reads:
 +		if len(read.data) > len(b) {
@@ -128,7 +169,7 @@ index fea0ad3..3e82e39 100644
 +		}
 +
 +		return copy(b, read.data), read.err
-+	case <-timeout:
++	case <-s.deadline().Done():
 +		return 0, os.ErrDeadlineExceeded
 +	case <-s.done:
 +		return 0, io.ErrClosedPipe
@@ -144,15 +185,81 @@ index fea0ad3..3e82e39 100644
  		return value.Read(b)
  	}
  
-@@ -106,6 +179,11 @@ func (s *srtpWriterFuture) Read(b []byte) (n int, err error) {
+@@ -106,6 +199,11 @@
  }
  
  func (s *srtpWriterFuture) SetReadDeadline(t time.Time) error {
 +	if s.rtxSSRC != 0 {
-+		s.readDeadline.Store(t)
++		s.deadline().Set(t)
 +
 +		return nil
 +	}
  	if value, ok := s.rtcpReadStream.Load().(*srtp.ReadStreamSRTCP); ok {
  		return value.SetReadDeadline(t)
  	}
+diff --git a/rtx_rtcp_test.go b/rtx_rtcp_test.go
+new file mode 100644
+--- /dev/null
++++ b/rtx_rtcp_test.go
+@@ -0,0 +1,61 @@
++package webrtc
++
++import (
++	"errors"
++	"os"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/pion/rtcp"
++)
++
++func TestMergedRTCPDeadlineChanges(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		s := &srtpWriterFuture{rtxSSRC: 2, done: make(chan struct{})}
++		reads := make(chan rtcpRead)
++		result := make(chan error, 1)
++		go func() { _, err := s.readMerged(reads, make([]byte, 1500)); result <- err }()
++		synctest.Wait()
++		_ = s.SetReadDeadline(time.Now().Add(time.Second))
++		time.Sleep(time.Second)
++		if err := <-result; !errors.Is(err, os.ErrDeadlineExceeded) {
++			t.Fatalf("blocked read: %v", err)
++		}
++		_ = s.SetReadDeadline(time.Time{})
++		go func() { _, err := s.readMerged(reads, make([]byte, 1500)); result <- err }()
++		synctest.Wait()
++		_ = s.SetReadDeadline(time.Now().Add(time.Second))
++		_ = s.SetReadDeadline(time.Now().Add(2 * time.Second))
++		time.Sleep(time.Second)
++		select {
++		case err := <-result:
++			t.Fatalf("old deadline fired: %v", err)
++		default:
++		}
++		reads <- rtcpRead{data: []byte{1}}
++		if err := <-result; err != nil {
++			t.Fatal(err)
++		}
++		_ = s.SetReadDeadline(time.Time{})
++	})
++}
++
++func TestRTXCompoundFeedbackDeduplication(t *testing.T) {
++	s := &srtpWriterFuture{ssrc: 1, rtxSSRC: 2}
++	for _, ids := range [][]uint32{{1}, {2}, {1, 2}, {2, 1}} {
++		var packets []rtcp.Packet
++		want := false
++		for _, id := range ids {
++			packets = append(packets, &rtcp.PictureLossIndication{MediaSSRC: id})
++			want = want || id == 1
++		}
++		data, err := rtcp.Marshal(packets)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got := s.includesMediaSSRC(data); got != want {
++			t.Fatalf("SSRCs %v: duplicate=%v, want %v", ids, got, want)
++		}
++	}
++}

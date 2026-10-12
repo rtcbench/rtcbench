@@ -51,7 +51,7 @@ func TestPadSendsChromiumRTXPadding(t *testing.T) {
 	*wire = (*wire)[:0]
 	for _, tc := range []struct{ request, copies, plain int }{
 		{625, 1, 0},  // 5 ms at 1 Mbps: one copy of the recent large packet
-		{187, 0, 1},  // a 1202-byte copy would overshoot 3x: one 255-byte padding packet
+		{187, 0, 1},  // a 1202-byte copy would overshoot 3x: one 224-byte padding packet
 		{1875, 2, 0}, // two copies
 	} {
 		before := len(*wire)
@@ -62,7 +62,7 @@ func TestPadSendsChromiumRTXPadding(t *testing.T) {
 				t.Fatalf("padding header %+v", p.header)
 			}
 			if p.header.Padding {
-				if p.header.PaddingSize != 255 || len(p.payload) != 0 {
+				if p.header.PaddingSize != 224 || len(p.payload) != 0 {
 					t.Fatalf("plain padding %+v", p.header)
 				}
 				plain++
@@ -150,7 +150,7 @@ func TestRetransmissionsSpendPaddingBudget(t *testing.T) {
 		t.Fatalf("Pad(2000)=%d after a %d-byte retransmission, padding=%d", got, repairSize, padded)
 	}
 	before = len(*wire)
-	if got := e.Pad(100); len(*wire) != before+1 || got != (*wire)[before].header.MarshalSize()+255 {
+	if got := e.Pad(100); len(*wire) != before+1 || got != (*wire)[before].header.MarshalSize()+224 {
 		t.Fatalf("retransmission counted twice: Pad(100)=%d", got)
 	}
 }
