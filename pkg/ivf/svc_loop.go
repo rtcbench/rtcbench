@@ -194,6 +194,10 @@ func SVCLoopIntoTrackUntil(
 		if numActive == 0 || wanted < numActive || isKeyPicture {
 			numActive = wanted
 		}
+		if ladder != nil {
+			enc := cfg.Ladder.encodings[ladder.encoding]
+			over.configure(enc.shares[max(1, min(3, cfg.NumTemporalLayers))-1][min(numActive, len(enc.rates))-1])
+		}
 		if ladder != nil && isKeyPicture {
 			// Chromium's encoder holds its output to the target less overhead and retransmissions,
 			// divided by how far it overshot. The encoding that, at its inflated rate, fits that
@@ -205,6 +209,7 @@ func SVCLoopIntoTrackUntil(
 			}
 			if enc := cfg.Ladder.encodings[ladder.encoding]; len(enc.heights) > 0 {
 				payloader.Config.Widths, payloader.Config.Heights = enc.widths, enc.heights
+				over.configure(enc.shares[max(1, min(3, cfg.NumTemporalLayers))-1][min(numActive, len(enc.rates))-1])
 			}
 			l.Debugf("[ivf-svc] target %d encoder %d overshoot %.2f inflation %.2f budget %.0f: %d layers of %dp at %d bps",
 				target, encoderTarget(target, sends.retransmissionShare()), over.factor(numActive), inflated.factor(), budget, numActive, family*4, cfg.Ladder.rate(ladder.encoding, numActive))

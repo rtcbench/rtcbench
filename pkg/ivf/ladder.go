@@ -32,6 +32,7 @@ type ladderEncoding struct {
 	rates           []int    // measured rate of each spatial layer
 	widths, heights []uint16 // spatial layer sizes from a key picture
 	base            int      // base layer height, the resolution family
+	shares          [3][]temporalShares
 }
 
 var (
@@ -75,6 +76,9 @@ func LoadLadder(recording, dir string) (*Ladder, error) {
 		}
 	}
 	l := &Ladder{}
+	if len(paths) == 0 {
+		return nil, fmt.Errorf("ivf: no encodings in ladder directory %q", dir)
+	}
 	for _, path := range append(paths, recording) {
 		if err := l.add(path); err != nil {
 			return nil, err
@@ -126,9 +130,40 @@ func (l *Ladder) add(path string) error {
 		return fmt.Errorf("ivf: ladder %q: %w", path, err)
 	}
 	keys := make([]bool, len(frames))
+	e := ladderEncoding{frames: frames, rates: probe.LayerBitratesBps, widths: probe.Widths, heights: probe.Heights}
+	for n := range e.shares {
+		e.shares[n] = make([]temporalShares, probe.NumSpatialLayers)
+	}
+	picture := 0
 	for i, f := range frames {
 		subs, err := vp9.ParseSuperframe(f.Data)
 		keys[i] = err == nil && len(subs) > 0 && isRawKeyframe(subs[0].Data)
+		if keys[i] {
+			picture = 0
+		}
+		for n := range e.shares {
+			tid := TemporalLayerID(picture, n+1)
+			bytes := 0
+			for sid, sub := range subs {
+				bytes += len(sub.Data)
+				e.shares[n][sid].rate[tid] += float64(bytes)
+				e.shares[n][sid].frames[tid]++
+			}
+		}
+		picture++
+	}
+	for _, layers := range e.shares {
+		for sid := range layers {
+			s := &layers[sid]
+			for _, values := range []*[3]float64{&s.rate, &s.frames} {
+				total := values[0] + values[1] + values[2]
+				if total > 0 {
+					for tid := range values {
+						values[tid] /= total
+					}
+				}
+			}
+		}
 	}
 	if l.keys == nil {
 		l.keys = keys
@@ -140,19 +175,6 @@ func (l *Ladder) add(path string) error {
 				return fmt.Errorf("ivf: ladder %q key pictures differ from the others at picture %d", path, i)
 			}
 		}
-	}
-	e := ladderEncoding{frames: frames, rates: probe.LayerBitratesBps}
-	for i, f := range frames {
-		if !keys[i] {
-			continue
-		}
-		subs, _ := vp9.ParseSuperframe(f.Data)
-		for _, sub := range subs {
-			if w, h, ok := vp9.FrameDimensions(sub.Data); ok {
-				e.widths, e.heights = append(e.widths, w), append(e.heights, h)
-			}
-		}
-		break
 	}
 	if len(e.heights) > 0 {
 		e.base = int(e.heights[0])
@@ -293,12 +315,18 @@ func (f *inflation) factor() float64 {
 type overshoot struct {
 	layers, sinceLayout int
 	temporal            [3]overshootDetector
+	shares              temporalShares
 }
 
-var (
-	temporalRateShare  = [3]float64{.5, .25, .25}
-	temporalFrameShare = [3]float64{.25, .25, .5}
-)
+type temporalShares struct {
+	rate, frames [3]float64
+}
+
+func (o *overshoot) configure(shares temporalShares) {
+	if o.shares != shares {
+		*o = overshoot{shares: shares}
+	}
+}
 
 type overshootDetector struct {
 	backlog, target float64 // bits, bps
@@ -322,7 +350,7 @@ func (o *overshoot) add(now time.Time, layers int, tid uint8, bytes int, adjuste
 		if !d.last.IsZero() {
 			d.backlog = max(0, d.backlog-d.target*now.Sub(d.last).Seconds())
 		}
-		d.last, d.target = now, adjusted*temporalRateShare[i]
+		d.last, d.target = now, adjusted*o.shares.rate[i]
 		for len(d.factors) > 0 && now.Sub(d.factors[0].at) > 3*time.Second {
 			d.sum -= d.factors[0].factor
 			d.factors = d.factors[1:]
@@ -330,7 +358,10 @@ func (o *overshoot) add(now time.Time, layers int, tid uint8, bytes int, adjuste
 	}
 	tl := min(int(tid), len(o.temporal)-1)
 	d := &o.temporal[tl]
-	ideal := d.target * picture.Seconds() / temporalFrameShare[tl]
+	if o.shares.frames[tl] == 0 {
+		return
+	}
+	ideal := d.target * picture.Seconds() / o.shares.frames[tl]
 	if ideal <= 0 {
 		return
 	}
@@ -354,10 +385,13 @@ func (o *overshoot) factor(layers int) float64 {
 	}
 	u := 0.0
 	for i, d := range o.temporal {
+		if o.shares.rate[i] == 0 {
+			continue
+		}
 		if len(d.factors) == 0 {
 			return 1.2
 		}
-		u += temporalRateShare[i] * d.sum / float64(len(d.factors))
+		u += o.shares.rate[i] * d.sum / float64(len(d.factors))
 	}
 	return min(max(u, 1), 2)
 }
