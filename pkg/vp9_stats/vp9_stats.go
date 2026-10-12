@@ -43,6 +43,7 @@ type pendingLayer struct {
 
 type pendingPicture struct {
 	rtpTimestamp uint32
+	lastSeq      uint16
 	lastArrival  int64
 	tid          uint8
 	key          bool
@@ -56,6 +57,8 @@ type pendingPicture struct {
 	hasTL0       bool
 	tl0          uint8
 	layers       [vp9.MaxSSLayers]pendingLayer
+	widths       [vp9.MaxSSLayers]uint16
+	heights      [vp9.MaxSSLayers]uint16
 }
 
 type referencePicture struct {
@@ -112,8 +115,9 @@ type FrameStatistics struct {
 
 	pending             map[uint32]*pendingPicture
 	pendingOrder        []uint32
-	finalizedTimestamp     uint32
-	hasFinalizedPicture    bool
+	finalizedTimestamp  uint32
+	hasFinalizedPicture bool
+	nextSeq             uint16
 	hasAssembledNonKey  bool
 	lastDecodable       int64
 	lastKeyframeRequest int64
@@ -340,7 +344,7 @@ func (stats *FrameStatistics) AcceptPacket(clientReadTime int64, seqNo uint16, r
 	stats.updateOrderAndJitter(clientReadTime, seqNo, rtpTimestamp)
 
 	stats.trackPicture(clientReadTime, seqNo, rtpTimestamp, payloadDesc, marker)
-	stats.finalizePictures(clientReadTime, rtpTimestamp)
+	stats.finalizePictures(clientReadTime, &rtpTimestamp)
 	stats.requestKeyframe(clientReadTime)
 
 	stats.updateInterval(clientReadTime)
@@ -426,6 +430,7 @@ func (stats *FrameStatistics) Tick(nowUS int64) {
 	if !stats.hasInOrderPacket {
 		return
 	}
+	stats.finalizePictures(nowUS, nil)
 	stats.requestKeyframe(nowUS)
 	for nowUS-stats.intervalStart >= DefaultIntervalUS {
 		stats.updateInterval(stats.intervalStart + DefaultIntervalUS)
@@ -534,8 +539,9 @@ func (stats *FrameStatistics) trackPicture(clientReadTime int64, seqNo uint16, r
 		mask = 32767
 	}
 	if picture == nil {
-		picture = &pendingPicture{rtpTimestamp: rtpTimestamp, tid: desc.TID,
-			flexible: desc.F != 0, hasPictureID: desc.I != 0, pictureID: desc.PictureID, pictureMask: mask}
+		picture = &pendingPicture{rtpTimestamp: rtpTimestamp, lastSeq: seqNo, tid: desc.TID,
+			flexible: desc.F != 0, hasPictureID: desc.I != 0, pictureID: desc.PictureID, pictureMask: mask,
+			widths: stats.layerWidth, heights: stats.layerHeight}
 		stats.pending[rtpTimestamp] = picture
 		index := len(stats.pendingOrder)
 		for index > 0 && int32(rtpTimestamp-stats.pendingOrder[index-1]) < 0 {
@@ -545,10 +551,16 @@ func (stats *FrameStatistics) trackPicture(clientReadTime int64, seqNo uint16, r
 		copy(stats.pendingOrder[index+1:], stats.pendingOrder[index:])
 		stats.pendingOrder[index] = rtpTimestamp
 	}
+	if desc.SSResolutionPresent != 0 {
+		picture.widths, picture.heights = stats.layerWidth, stats.layerHeight
+	}
 	if picture.flexible && (desc.I == 0 || desc.F == 0 || desc.PictureID != picture.pictureID || mask != picture.pictureMask) {
 		picture.invalidRefs = true
 	}
 	picture.lastArrival = clientReadTime
+	if int16(seqNo-picture.lastSeq) > 0 {
+		picture.lastSeq = seqNo
+	}
 	if desc.L != 0 {
 		picture.tid = desc.TID
 		if desc.F == 0 {
@@ -598,7 +610,7 @@ func (picture *pendingPicture) decodableSID() int {
 	return sid
 }
 
-func (stats *FrameStatistics) finalizePictures(now int64, incomingTimestamp uint32) {
+func (stats *FrameStatistics) finalizePictures(now int64, incomingTimestamp *uint32) {
 	if stats.framesComplete == 0 && !stats.hasAssembledNonKey {
 		for i, timestamp := range stats.pendingOrder {
 			picture := stats.pending[timestamp]
@@ -613,9 +625,10 @@ func (stats *FrameStatistics) finalizePictures(now int64, incomingTimestamp uint
 		sid := picture.decodableSID()
 		complete := sid == int(picture.maxSID)
 		newer := len(stats.pendingOrder) > 1
+		hold := len(stats.pendingOrder) <= 32 && now-picture.lastArrival < 200_000
 		if picture.flexible {
 			reference, reset := stats.flexibleReference(picture, sid, complete)
-			if reference.ready == 0 && len(stats.pendingOrder) <= 32 && (!newer || now-picture.lastArrival < 200_000) {
+			if reference.ready == 0 && hold {
 				canAdvance := false
 				for _, timestamp := range stats.pendingOrder[1:] {
 					later := stats.pending[timestamp]
@@ -650,11 +663,8 @@ func (stats *FrameStatistics) finalizePictures(now int64, incomingTimestamp uint
 				sid = -1
 			}
 		} else {
-			if complete {
-				if !picture.marker && !newer {
-					break
-				}
-			} else if len(stats.pendingOrder) <= 32 && (!newer || now-picture.lastArrival < 200_000) {
+			gap := stats.hasFinalizedPicture && !picture.key && picture.layers[0].beginSeq != stats.nextSeq
+			if hold && (!complete || gap || (!picture.marker && !newer)) {
 				break
 			}
 			stats.hasFlexID = false
@@ -691,7 +701,7 @@ func (stats *FrameStatistics) finalizePictures(now int64, incomingTimestamp uint
 		}
 
 		decodable := sid >= 0
-		if !stats.initialized || stats.rtpTimestamps[picture.rtpTimestamp] > 0 || picture.rtpTimestamp == incomingTimestamp {
+		if !stats.initialized || stats.rtpTimestamps[picture.rtpTimestamp] > 0 || (incomingTimestamp != nil && picture.rtpTimestamp == *incomingTimestamp) {
 			stats.frameComplete[picture.rtpTimestamp] = decodable
 		}
 		if decodable {
@@ -699,8 +709,8 @@ func (stats *FrameStatistics) finalizePictures(now int64, incomingTimestamp uint
 			stats.intervalFrames++
 			stats.lastDecodable = now
 			stats.lastFrameSID = uint8(sid)
-			stats.frameWidth = stats.layerWidth[sid]
-			stats.frameHeight = stats.layerHeight[sid]
+			stats.frameWidth = picture.widths[sid]
+			stats.frameHeight = picture.heights[sid]
 			if stats.initialized && stats.rtpTimestamps[picture.rtpTimestamp] > 0 {
 				stats.uniqueCompleteFrames++
 			}
@@ -708,6 +718,7 @@ func (stats *FrameStatistics) finalizePictures(now int64, incomingTimestamp uint
 			stats.framesLost++
 		}
 		stats.finalizedTimestamp, stats.hasFinalizedPicture = picture.rtpTimestamp, true
+		stats.nextSeq = picture.lastSeq + 1
 		delete(stats.pending, picture.rtpTimestamp)
 		stats.pendingOrder = stats.pendingOrder[1:]
 	}

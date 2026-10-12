@@ -110,11 +110,11 @@ func TestFlexiblePendingBoundsAndReadyEscape(t *testing.T) {
 	if len(stats.pending) != 32 || stats.framesLost != 1 {
 		t.Fatalf("pending=%d lost=%d", len(stats.pending), stats.framesLost)
 	}
-	stats.finalizePictures(201001, 0)
+	stats.Tick(201001)
 	if stats.framesLost != 1 {
 		t.Fatal("expired before200ms")
 	}
-	stats.finalizePictures(201002, 0)
+	stats.Tick(201002)
 	if stats.framesLost != 2 {
 		t.Fatal("did not expire at200ms")
 	}
