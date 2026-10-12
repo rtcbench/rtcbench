@@ -88,6 +88,21 @@ func TestPacketSchedulerTokenBucketAndQueueLimit(t *testing.T) {
 	})
 }
 
+func TestPacketLargerThanBurstStillMakesProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		delivered := make(chan struct{}, 1)
+		s := newPacketScheduler(&ImpairmentProfile{BandwidthBps: 800_000, BurstBytes: 1000}, "small-burst", func([]byte) { delivered <- struct{}{} })
+		defer s.Close()
+		s.Enqueue(make([]byte, 1500))
+		synctest.Wait()
+		time.Sleep(5 * time.Millisecond)
+		synctest.Wait()
+		if len(delivered) != 1 {
+			t.Fatal("normal MTU packet was discarded by a smaller burst")
+		}
+	})
+}
+
 func TestPacketSchedulerDynamicBandwidth(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		profile := &ImpairmentProfile{BandwidthBps: 10_000_000, BurstBytes: 1500}

@@ -235,9 +235,6 @@ func (s *packetScheduler) reserveLocked(now time.Time, size int) (time.Time, boo
 		return now, true
 	}
 	s.refillLocked(now)
-	if size > profileBurstBytes(&s.profile) {
-		return time.Time{}, false
-	}
 	tokens := s.tokens - float64(size)
 	wait := time.Duration(0)
 	if tokens < 0 {

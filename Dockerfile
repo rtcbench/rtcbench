@@ -2,9 +2,11 @@ FROM golang:1.25-bookworm AS builder
 
 WORKDIR /app
 COPY go.mod go.sum ./
-COPY third_party/pion-webrtc/prepare.sh third_party/pion-webrtc/rtx-rtcp.patch ./third_party/pion-webrtc/
-COPY third_party/livekit-sdk-svc/prepare.sh third_party/livekit-sdk-svc/dependency-descriptor.patch ./third_party/livekit-sdk-svc/
-RUN sh third_party/pion-webrtc/prepare.sh && sh third_party/livekit-sdk-svc/prepare.sh && go mod download
+COPY Makefile ./
+COPY internal/patchmodule ./internal/patchmodule
+COPY third_party/pion-webrtc/rtx-rtcp.patch ./third_party/pion-webrtc/
+COPY third_party/livekit-sdk-svc/dependency-descriptor.patch ./third_party/livekit-sdk-svc/
+RUN make third_party/pion-webrtc/src/.patched third_party/livekit-sdk-svc/src/.patched && go mod download
 
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
