@@ -48,7 +48,12 @@ func TestTickSuppressesRequestsDuringKeyPictureReception(t *testing.T) {
 	}
 	pd.B, pd.E = 0, 1
 	stats.AcceptPacket(301100, 2, 4600, 100, &pd, true)
-	stats.Tick(3301099)
+	if stats.framesComplete != 0 {
+		t.Fatal("late packet restored an expired key picture")
+	}
+	pd.B = 1
+	stats.AcceptPacket(302000, 3, 8200, 100, &pd, true)
+	stats.Tick(3301999)
 	if len(requests) != 2 {
 		t.Fatalf("completed key did not restore frame timeout: %v", requests)
 	}
