@@ -57,7 +57,7 @@ func NewPlugin() rtcbench.Plugin {
 func (p *Plugin) Setup(ctx context.Context, e rtcbench.PluginEnv) error {
 	settings := e.Config().Spec.PluginConfig[PluginID].(map[string]any)
 	baseURL := settings[cfgServerRoot].(string)
-	p.publishers = e.Config().Spec.Conference.UsersPerRoom
+	p.publishers = max(4096, e.Config().Spec.Conference.UsersPerRoom)
 	if value, present := settings["maxPublishers"]; present {
 		limit, ok := value.(int)
 		switch number := value.(type) {
@@ -71,7 +71,7 @@ func (p *Plugin) Setup(ctx context.Context, e rtcbench.PluginEnv) error {
 			limit = int(number)
 			ok = float64(limit) == number
 		}
-		if !ok || limit < max(1, p.publishers) {
+		if !ok || limit < max(1, e.Config().Spec.Conference.UsersPerRoom) {
 			return fmt.Errorf("janus: maxPublishers must be an integer at least usersPerRoom")
 		}
 		p.publishers = limit
@@ -224,7 +224,7 @@ func (p *participant) JoinRoom(ctx context.Context, req *rtcbench.JoinRequest) e
 	if p.role != rtcbench.Sender && p.role != rtcbench.Viewer && p.role != rtcbench.Both {
 		return rtcbench.ErrUnsupportedRole
 	}
-	session, handleID, joined, err := p.plugin.joinPublisher(ctx, p.log, roomID, p.userID)
+	session, handleID, joined, err := p.plugin.joinPublisher(ctx, p.log, roomID, p.userID, p.role != rtcbench.Sender)
 	if err != nil {
 		return err
 	}
@@ -333,14 +333,14 @@ func (p *participant) UnpublishVideo(ctx context.Context, req *rtcbench.Unpublis
 	return nil
 }
 
-func (p *Plugin) joinPublisher(ctx context.Context, l *log.Logger, roomID int64, userID string) (*janus.Session, int64, *janus.JanusMsg, error) {
+func (p *Plugin) joinPublisher(ctx context.Context, l *log.Logger, roomID int64, userID string, receiveEvents bool) (*janus.Session, int64, *janus.JanusMsg, error) {
 	sessionID, err := p.client.CreateSession()
 	if err != nil {
 		return nil, 0, nil, fmt.Errorf("%w: create session: %v", rtcbench.ErrCannotJoinRoom, err)
 	}
 	l.Infof("session created: %d", sessionID)
 
-	session := janus.NewSession(ctx, p.client, sessionID, l)
+	session := janus.NewSession(ctx, p.client, sessionID, l, receiveEvents)
 
 	handleID, err := p.client.AttachPlugin(sessionID, videoroomPlugin)
 	if err != nil {
@@ -506,75 +506,36 @@ func (p *Plugin) subscribe(l *log.Logger, session *janus.Session, pubHandleID in
 		l.Infof("[pion] ConnectionState: %s", s)
 	})
 
-	go func() {
-		known := map[float64]bool{}
-		attached := false
-		update := func(msg *janus.JanusMsg) error {
-			if msg.PluginData == nil {
-				return nil
-			}
-			data := msg.PluginData.Data
-			for _, key := range []string{"unpublished", "leaving"} {
-				if id, ok := data[key].(float64); ok {
-					delete(known, id)
-				}
-			}
-			pubs, _ := data["publishers"].([]any)
-			streams := publisherStreams(pubs, known)
-			if len(streams) == 0 {
-				return nil
-			}
-			body := map[string]any{"request": "subscribe", "streams": streams}
-			if !attached {
-				body["request"], body["ptype"], body["room"] = "join", "subscriber", roomID
-			}
-			response, err := session.Send(subHandleID, body, nil)
-			if err != nil {
-				return err
-			}
-			if response.JSEP == nil {
-				return fmt.Errorf("subscriber response missing offer: %v", response.PluginData)
-			}
-			answer, err := janus.AnswerSubscriber(pc, response.JSEP.SDP)
-			if err != nil {
-				return err
-			}
-			if _, err := session.Send(subHandleID, map[string]any{"request": "start"}, &janus.JSEP{Type: "answer", SDP: answer}); err != nil {
-				return err
-			}
-			attached = true
-			for _, stream := range streams {
-				known[stream["feed"].(float64)] = true
-			}
-			return nil
+	attached := false
+	negotiate := func(streams []map[string]any) error {
+		body := map[string]any{"request": "subscribe", "streams": streams}
+		if !attached {
+			body["request"], body["ptype"], body["room"] = "join", "subscriber", roomID
 		}
-		if err := update(joined); err != nil {
-			l.Errorf("subscribe: %v", err)
+		response, err := session.Send(subHandleID, body, nil)
+		if err != nil {
+			return err
 		}
-		for {
-			select {
-			case <-session.Done():
-				return
-			case event := <-session.Events():
-				if event.Sender == pubHandleID {
-					if err := update(event); err != nil {
-						l.Errorf("subscribe: %v", err)
-					}
-				}
-			}
+		if response.JSEP == nil {
+			return fmt.Errorf("subscriber response missing offer: %v", response.PluginData)
 		}
-	}()
-	return pc, nil
-}
-
-func publisherStreams(publishers []any, known map[float64]bool) []map[string]any {
-	var streams []map[string]any
-	for _, publisher := range publishers {
-		pub, _ := publisher.(map[string]any)
-		id, ok := pub["id"].(float64)
-		if ok && !known[id] {
-			streams = append(streams, map[string]any{"feed": id})
+		answer, err := janus.AnswerSubscriber(pc, response.JSEP.SDP)
+		if err != nil {
+			return err
 		}
+		started, err := session.Send(subHandleID, map[string]any{"request": "start"}, &janus.JSEP{Type: "answer", SDP: answer})
+		if err != nil {
+			return err
+		}
+		if started.PluginData == nil || started.PluginData.Data["started"] != "ok" {
+			return fmt.Errorf("subscriber did not start: %v", started.PluginData)
+		}
+		attached = true
+		return nil
 	}
-	return streams
+	if err := watchPublishers(session.Done(), session.Events(), pubHandleID, joined, negotiate, l); err != nil {
+		_ = pc.Close()
+		return nil, fmt.Errorf("%w: subscribe: %v", rtcbench.ErrCannotJoinRoom, err)
+	}
+	return pc, nil
 }

@@ -19,20 +19,27 @@ type Session struct {
 	mu        sync.Mutex
 	pending   map[string]chan *JanusMsg
 	eventsC   chan *JanusMsg
+	events    []*JanusMsg
+	wake      chan struct{}
+	closeOnce sync.Once
 	ctx       context.Context
 	cancel    context.CancelFunc
 }
 
-func NewSession(ctx context.Context, client *Client, sessionID int64, log *log.Logger) *Session {
+func NewSession(ctx context.Context, client *Client, sessionID int64, log *log.Logger, receiveEvents bool) *Session {
 	ctx, cancel := context.WithCancel(ctx)
 	s := &Session{
 		client:    client,
 		sessionID: sessionID,
 		log:       log,
 		pending:   make(map[string]chan *JanusMsg),
-		eventsC:   make(chan *JanusMsg, 64),
+		wake:      make(chan struct{}, 1),
 		ctx:       ctx,
 		cancel:    cancel,
+	}
+	if receiveEvents {
+		s.eventsC = make(chan *JanusMsg, 64)
+		go s.deliverEvents()
 	}
 	go s.loop()
 	return s
@@ -47,21 +54,20 @@ func (s *Session) Send(handleID int64, body map[string]any, jsep *JSEP) (*JanusM
 	s.mu.Lock()
 	s.pending[txn] = ch
 	s.mu.Unlock()
-
-	resp, err := s.client.SendMessage(s.sessionID, handleID, body, jsep, txn)
-	if err != nil {
+	defer func() {
 		s.mu.Lock()
 		delete(s.pending, txn)
 		s.mu.Unlock()
+	}()
+
+	resp, err := s.client.SendMessage(s.sessionID, handleID, body, jsep, txn)
+	if err != nil {
 		return nil, err
 	}
 
 	// Janus can respond synchronously (not an "ack") for some operations.
 	// If so, use that response directly rather than waiting for long-poll.
 	if resp != nil && resp.Janus != "ack" {
-		s.mu.Lock()
-		delete(s.pending, txn)
-		s.mu.Unlock()
 		return resp, nil
 	}
 
@@ -69,9 +75,6 @@ func (s *Session) Send(handleID int64, body map[string]any, jsep *JSEP) (*JanusM
 	case msg := <-ch:
 		return msg, nil
 	case <-time.After(30 * time.Second):
-		s.mu.Lock()
-		delete(s.pending, txn)
-		s.mu.Unlock()
 		return nil, fmt.Errorf("janus: timeout waiting for transaction %s", txn)
 	case <-s.ctx.Done():
 		return nil, s.ctx.Err()
@@ -84,7 +87,34 @@ func (s *Session) Events() <-chan *JanusMsg {
 }
 
 func (s *Session) Close() {
-	s.cancel()
+	s.closeOnce.Do(func() {
+		s.cancel()
+		if err := s.client.DestroySession(s.sessionID); err != nil {
+			s.log.Errorf("destroy session: %v", err)
+		}
+	})
+}
+
+func (s *Session) deliverEvents() {
+	for {
+		s.mu.Lock()
+		var event *JanusMsg
+		var out chan *JanusMsg
+		if len(s.events) > 0 {
+			event, out = s.events[0], s.eventsC
+		}
+		s.mu.Unlock()
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-s.wake:
+		case out <- event:
+			s.mu.Lock()
+			s.events[0] = nil
+			s.events = s.events[1:]
+			s.mu.Unlock()
+		}
+	}
 }
 
 func (s *Session) loop() {
@@ -145,10 +175,15 @@ func (s *Session) dispatch(msg *JanusMsg) {
 		}
 	}
 
+	if s.eventsC == nil {
+		return
+	}
+	s.mu.Lock()
+	s.events = append(s.events, msg)
+	s.mu.Unlock()
 	select {
-	case s.eventsC <- msg:
+	case s.wake <- struct{}{}:
 	default:
-		s.log.Errorf("event channel full, dropping: %s", msg.Janus)
 	}
 }
 

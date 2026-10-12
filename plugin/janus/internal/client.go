@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -78,11 +79,18 @@ func (c *Client) getJSON(path string) (map[string]any, error) {
 }
 
 func (c *Client) postJSON(path string, body any) (*JanusMsg, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	b, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.httpClient.Post(c.baseURL+path, "application/json", bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -154,6 +162,13 @@ func (c *Client) Keepalive(sessionID int64) error {
 	_, err := c.postJSON(fmt.Sprintf("/%d", sessionID), map[string]any{
 		"janus":       "keepalive",
 		"transaction": uuid.NewString(),
+	})
+	return err
+}
+
+func (c *Client) DestroySession(sessionID int64) error {
+	_, err := c.postJSON(fmt.Sprintf("/%d", sessionID), map[string]any{
+		"janus": "destroy", "transaction": uuid.NewString(),
 	})
 	return err
 }
