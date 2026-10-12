@@ -5,6 +5,8 @@ import (
 )
 
 var ErrEmptyPayload = errors.New("empty payload")
+var ErrTruncatedDescriptor = errors.New("truncated descriptor")
+var ErrInvalidReference = errors.New("invalid VP9 reference")
 
 type PayloadDescriptor struct {
 	I         uint8
@@ -16,6 +18,8 @@ type PayloadDescriptor struct {
 	V         uint8
 	Z         uint8
 	M         uint8
+	NumRefs   uint8
+	PDiff     [3]uint8
 	PictureID uint16
 	TID       uint8
 	UBit      uint8
@@ -24,9 +28,16 @@ type PayloadDescriptor struct {
 	TL0PicIdx uint8
 	SSPresent uint8
 
+	SSNumLayers         uint8
+	SSResolutionPresent uint8
+	SSWidths            [MaxSSLayers]uint16
+	SSHeights           [MaxSSLayers]uint16
+
 	// ByteLength total VP9 payload descriptor size in bytes
 	ByteLength int
 }
+
+const MaxSSLayers = 8
 
 // ParseVP9PayloadDescriptor parses the VP9 payload descriptor from RTP payload
 func ParseVP9PayloadDescriptor(payload []byte, desc *PayloadDescriptor) error {
@@ -47,22 +58,22 @@ func ParseVP9PayloadDescriptor(payload []byte, desc *PayloadDescriptor) error {
 	desc.Z = firstByte & 1
 
 	ptr := 1
-	if ptr >= len(payload) {
-		desc.ByteLength = ptr
-		return nil
-	}
 
 	// Parse optional Picture ID
 	if desc.I != 0 {
-		pictureIDByte := payload[ptr]
-		ptr++
 		if ptr >= len(payload) {
 			desc.ByteLength = ptr
-			return nil
+			return ErrTruncatedDescriptor
 		}
+		pictureIDByte := payload[ptr]
+		ptr++
 
 		desc.PictureID = uint16(pictureIDByte & 0x7F) // Lower 7 bits
 		if pictureIDByte&0x80 != 0 {                  // Extended Picture ID
+			if ptr >= len(payload) {
+				desc.ByteLength = ptr
+				return ErrTruncatedDescriptor
+			}
 			desc.PictureID = (desc.PictureID << 8) | uint16(payload[ptr])
 			ptr++
 			desc.M = 1
@@ -75,7 +86,7 @@ func ParseVP9PayloadDescriptor(payload []byte, desc *PayloadDescriptor) error {
 	if desc.L != 0 {
 		if ptr >= len(payload) {
 			desc.ByteLength = ptr
-			return nil
+			return ErrTruncatedDescriptor
 		}
 
 		layerByte := payload[ptr]
@@ -89,7 +100,7 @@ func ParseVP9PayloadDescriptor(payload []byte, desc *PayloadDescriptor) error {
 		if desc.F == 0 {
 			if ptr >= len(payload) {
 				desc.ByteLength = ptr
-				return nil
+				return ErrTruncatedDescriptor
 			}
 			desc.TL0PicIdx = payload[ptr] // Temporal Layer 0 Picture Index
 			ptr++
@@ -100,10 +111,16 @@ func ParseVP9PayloadDescriptor(payload []byte, desc *PayloadDescriptor) error {
 		for i := 0; i < 3; i++ {
 			if ptr >= len(payload) {
 				desc.ByteLength = ptr
-				return nil
+				return ErrTruncatedDescriptor
 			}
 			pdiff := payload[ptr]
 			ptr++
+			if pdiff>>1 == 0 || (i == 2 && pdiff&1 != 0) {
+				desc.ByteLength = ptr
+				return ErrInvalidReference
+			}
+			desc.PDiff[i] = pdiff >> 1
+			desc.NumRefs++
 			if (pdiff & 0x01) == 0 {
 				break
 			}
@@ -116,7 +133,7 @@ func ParseVP9PayloadDescriptor(payload []byte, desc *PayloadDescriptor) error {
 
 		if ptr >= len(payload) {
 			desc.ByteLength = ptr
-			return nil
+			return ErrTruncatedDescriptor
 		}
 
 		ss := payload[ptr]
@@ -126,19 +143,27 @@ func ParseVP9PayloadDescriptor(payload []byte, desc *PayloadDescriptor) error {
 		y := (ss >> 4) & 0x01
 		g := (ss >> 3) & 0x01
 
+		desc.SSNumLayers = nS + 1
+
 		if y != 0 {
 			need := int(nS+1) * 4
 			if ptr+need > len(payload) {
 				desc.ByteLength = ptr
-				return nil
+				return ErrTruncatedDescriptor
 			}
+			for i := 0; i <= int(nS); i++ {
+				off := ptr + i*4
+				desc.SSWidths[i] = uint16(payload[off])<<8 | uint16(payload[off+1])
+				desc.SSHeights[i] = uint16(payload[off+2])<<8 | uint16(payload[off+3])
+			}
+			desc.SSResolutionPresent = 1
 			ptr += need
 		}
 
 		if g != 0 {
 			if ptr >= len(payload) {
 				desc.ByteLength = ptr
-				return nil
+				return ErrTruncatedDescriptor
 			}
 
 			nG := payload[ptr]
@@ -147,7 +172,7 @@ func ParseVP9PayloadDescriptor(payload []byte, desc *PayloadDescriptor) error {
 			for i := 0; i < int(nG); i++ {
 				if ptr >= len(payload) {
 					desc.ByteLength = ptr
-					return nil
+					return ErrTruncatedDescriptor
 				}
 
 				pgByte := payload[ptr]
@@ -156,7 +181,7 @@ func ParseVP9PayloadDescriptor(payload []byte, desc *PayloadDescriptor) error {
 				r := (pgByte >> 2) & 0x03
 				if ptr+int(r) > len(payload) {
 					desc.ByteLength = ptr
-					return nil
+					return ErrTruncatedDescriptor
 				}
 				ptr += int(r)
 			}

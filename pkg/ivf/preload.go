@@ -61,6 +61,9 @@ func loadOneFile(path string) ([]Frame, error) {
 	defaultDur := 33 * time.Millisecond
 	num := header.TimebaseNumerator
 	den := header.TimebaseDenominator
+	if num > 0 && den > 0 {
+		defaultDur = time.Duration(int64(time.Second) * int64(num) / int64(den))
+	}
 	var prevTS *uint64
 
 	var frames []Frame
@@ -98,4 +101,3 @@ func loadOneFile(path string) ([]Frame, error) {
 	}
 	return frames, nil
 }
-

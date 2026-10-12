@@ -20,26 +20,50 @@ const (
 	fpsEWMAAlpha     = float32(0.9)
 	bitrateEWMAAlpha = fpsEWMAAlpha
 
-	// frameJitterGain is 1/16, matching RFC 3550 jitter EWMA gain but applied per-frame
+	rtpClockRate = 90_000
+
 	frameJitterGain = 1.0 / 16.0
+
+	jitterMaxDiffUS = 5 * 1_000_000.0
+
+	DefaultIntervalUS = int64(1_000_000)
 )
 
-// pendingFrame accumulates packets for the current in-progress frame
-type pendingFrame struct {
+type pendingLayer struct {
+	beginSeq   uint16
+	endSeq     uint16
+	hasBegin   bool
+	hasEnd     bool
+	predicted  bool
+	interLayer bool
+	numRefs    uint8
+	refs       [3]uint8
+	received   map[uint16]struct{}
+}
+
+type pendingPicture struct {
 	rtpTimestamp uint32
-	firstArrival int64
 	lastArrival  int64
-	firstSeqNo   uint16
-	nextSeqNo    uint16 // one past the highest sequence number in this frame
-	packetCount  int
-	totalBytes   int
-	complete     bool                // false while sequence gaps remain
-	seen         map[uint16]struct{} // allocated only after a gap or duplicate
+	tid          uint8
+	key          bool
+	marker       bool
+	maxSID       uint8
+	flexible     bool
+	hasPictureID bool
+	pictureID    uint16
+	pictureMask  uint16
+	invalidRefs  bool
+	hasTL0       bool
+	tl0          uint8
+	layers       [vp9.MaxSSLayers]pendingLayer
+}
+
+type referencePicture struct {
+	id    int64
+	ready uint8
 }
 
 type FrameStatistics struct {
-	// onFrameLost is called when a frame is finalized as incomplete.
-	// The argument is the current time in UnixNano. May be nil.
 	onFrameLost func(nowNano int64)
 
 	// bufferSize ring buffer capacity
@@ -86,17 +110,24 @@ type FrameStatistics struct {
 
 	// --- frame tracking ---
 
-	// currentFrame accumulates packets for the in-progress frame (nil before first packet)
-	currentFrame *pendingFrame
+	pending             map[uint32]*pendingPicture
+	pendingOrder        []uint32
+	finalizedTimestamp     uint32
+	hasFinalizedPicture    bool
+	hasAssembledNonKey  bool
+	lastDecodable       int64
+	lastKeyframeRequest int64
+	hasKeyframeRequest  bool
+	lastPacketArrival   int64
 
-	// prevFrameFirstArrival first packet arrival time of the previously finalized frame
-	prevFrameFirstArrival int64
-
-	// prevFrameRTPTimestamp RTP timestamp of the previously finalized frame
-	prevFrameRTPTimestamp uint32
-
-	// hasPrevFrame indicates that prevFrameFirstArrival is valid
-	hasPrevFrame bool
+	// Tracks descriptor reference continuity, not decoding or presentation.
+	spatialReady [vp9.MaxSSLayers]bool
+	hasTL0       bool
+	lastTL0      uint8
+	flexHistory  [128]referencePicture
+	flexID       int64
+	flexRawID    uint16
+	hasFlexID    bool
 
 	// frameComplete tracks whether each finalized frame (by RTP timestamp) was complete
 	frameComplete map[uint32]bool
@@ -110,19 +141,41 @@ type FrameStatistics struct {
 	// latestSmoothDecoderFPS EWMA-smoothed decoder FPS
 	latestSmoothDecoderFPS float32
 
-	// frameJitterUS RFC 3550 style EWMA frame interarrival jitter in microseconds
-	frameJitterUS float64
-
-	// packet-level RFC 3550 interarrival jitter (EWMA, microseconds)
-	prevPktArrival      int64
-	prevPktRTPTimestamp uint32
-	packetJitterUS      float64
-
 	// framesComplete monotonic count of finalized complete frames
 	framesComplete int64
 
 	// framesLost monotonic count of finalized incomplete frames
 	framesLost int64
+
+	hasInOrderPacket bool
+
+	recvSeqMax int64
+
+	inOrderPackets int64
+
+	lastInOrderArrival int64
+
+	lastInOrderRTPTimestamp uint32
+
+	frameJitterQ4 int32
+
+	packetJitterUS float64
+
+	layerWidth  [vp9.MaxSSLayers]uint16
+	layerHeight [vp9.MaxSSLayers]uint16
+
+	lastFrameSID uint8
+
+	frameWidth  uint16
+	frameHeight uint16
+
+	intervalStart       int64
+	intervalBytes       int64
+	intervalFrames      int64
+	lastIntervalBitrate float32
+	lastIntervalFPS     float32
+	lastIntervalStartUS int64
+	lastIntervalEndUS   int64
 }
 
 // SampleData per-sample data which is reset on EndSample()
@@ -189,6 +242,17 @@ type VideoQualitySample struct {
 	// EstimatedDecoderFPS best decodable frame per second value we offer
 	EstimatedDecoderFPS int `json:"est_dec_fps"`
 
+	IntervalBitrate float32 `json:"int_br"`
+
+	IntervalFPS     float32 `json:"int_fps"`
+	IntervalStartUS int64   `json:"int_start_us"`
+	IntervalEndUS   int64   `json:"int_end_us"`
+
+	FrameWidth  uint16 `json:"frame_width"`
+	FrameHeight uint16 `json:"frame_height"`
+
+	FrameSID uint8 `json:"frame_sid"`
+
 	// FrameJitterUS EWMA frame interarrival jitter in microseconds
 	FrameJitterUS float64 `json:"frame_jitter_us"`
 
@@ -228,19 +292,20 @@ func NewFrameStatistics(bufferSize int) *FrameStatistics {
 		bufferSize:    bufferSize,
 		packets:       make([]frameInfo, bufferSize),
 		frameComplete: make(map[uint32]bool),
+		pending:       make(map[uint32]*pendingPicture),
 	}
 }
 
-// SetOnFrameLost registers a callback invoked when a frame is finalized as
-// incomplete. The argument is the current time in UnixNano.
 func (stats *FrameStatistics) SetOnFrameLost(fn func(nowNano int64)) {
 	stats.onFrameLost = fn
 }
 
+func (stats *FrameStatistics) RecordPacketArrival(nowUS int64) {
+	stats.lastPacketArrival = nowUS
+}
+
 // AcceptPacket updates the stat tracker with information about the newly arrived VP9 RTP packet.
-// seqNo is the RTP sequence number used for frame completeness detection.
-// Sequence gaps mark a frame incomplete only if they remain when it is finalized
-func (stats *FrameStatistics) AcceptPacket(clientReadTime int64, seqNo uint16, rtpTimestamp uint32, nBytes int, payloadDesc *vp9.PayloadDescriptor) {
+func (stats *FrameStatistics) AcceptPacket(clientReadTime int64, seqNo uint16, rtpTimestamp uint32, nBytes int, payloadDesc *vp9.PayloadDescriptor, marker bool) {
 	spatialID := payloadDesc.SID
 	temporalID := payloadDesc.TID
 
@@ -249,32 +314,36 @@ func (stats *FrameStatistics) AcceptPacket(clientReadTime int64, seqNo uint16, r
 		return
 	}
 
-	// RFC 3550 packet-level interarrival jitter.
-	// Only update for in-order packets (non-decreasing RTP timestamp).
-	// Out-of-order packets — including NACK retransmissions that arrive with
-	// stale RTP timestamps — would produce large negative dS values and inflate
-	// the jitter EWMA by hundreds of ms.  Skipping them entirely (both the
-	// EWMA update and the prevPkt state) keeps the measurement anchored to the
-	// last in-order packet so the next in-order packet sees a correct baseline.
-	if stats.prevPktArrival == 0 {
-		// First packet: initialise state, skip jitter calculation.
-		stats.prevPktArrival = clientReadTime
-		stats.prevPktRTPTimestamp = rtpTimestamp
-	} else if int32(rtpTimestamp-stats.prevPktRTPTimestamp) >= 0 {
-		dR := float64(clientReadTime - stats.prevPktArrival)                                  // µs
-		dS := float64(int32(rtpTimestamp-stats.prevPktRTPTimestamp)) * 1_000_000.0 / 90_000.0 // RTP ticks -> µs
-		d := dR - dS
-		if d < 0 {
-			d = -d
-		}
-		stats.packetJitterUS += (d - stats.packetJitterUS) / 16.0
-		stats.prevPktArrival = clientReadTime
-		stats.prevPktRTPTimestamp = rtpTimestamp
+	stats.sample.TotalBytes += int64(nBytes)
+	if stats.sample.FirstPacketClientReadTime == 0 {
+		stats.sample.FirstPacketClientReadTime = clientReadTime
 	}
-	// else: out-of-order packet — leave prevPkt unchanged.
+	stats.sample.LastPacketClientReadTime = clientReadTime
+	stats.RecordPacketArrival(clientReadTime)
+	if stats.intervalStart == 0 && stats.intervalBytes == 0 {
+		stats.intervalStart = clientReadTime
+	}
+	stats.intervalBytes += int64(nBytes)
 
-	// --- frame boundary tracking (before ring buffer logic) ---
-	stats.trackFrame(clientReadTime, seqNo, rtpTimestamp, nBytes)
+	if stats.pending[rtpTimestamp] == nil && stats.hasFinalizedPicture && int32(rtpTimestamp-stats.finalizedTimestamp) <= 0 {
+		stats.updateInterval(clientReadTime)
+		return
+	}
+	if !stats.hasInOrderPacket {
+		stats.lastDecodable = clientReadTime
+	}
+
+	if payloadDesc.SSResolutionPresent != 0 {
+		stats.updateLayerResolutions(payloadDesc)
+	}
+
+	stats.updateOrderAndJitter(clientReadTime, seqNo, rtpTimestamp)
+
+	stats.trackPicture(clientReadTime, seqNo, rtpTimestamp, payloadDesc, marker)
+	stats.finalizePictures(clientReadTime, rtpTimestamp)
+	stats.requestKeyframe(clientReadTime)
+
+	stats.updateInterval(clientReadTime)
 
 	// --- ring buffer logic ---
 	evictedPacket := stats.packets[stats.pos]
@@ -308,7 +377,9 @@ func (stats *FrameStatistics) AcceptPacket(clientReadTime int64, seqNo uint16, r
 			if complete {
 				stats.uniqueCompleteFrames--
 			}
-			delete(stats.frameComplete, evictedPacket.rtpTimestamp)
+			if evictedPacket.rtpTimestamp != rtpTimestamp {
+				delete(stats.frameComplete, evictedPacket.rtpTimestamp)
+			}
 		}
 	}
 
@@ -349,114 +420,333 @@ func (stats *FrameStatistics) AcceptPacket(clientReadTime int64, seqNo uint16, r
 	stats.latestSmoothBitrate = bitrateEWMAAlpha*stats.latestSmoothBitrate + (1.0-bitrateEWMAAlpha)*bufferBitrate
 
 	stats.pos = (stats.pos + 1) % stats.bufferSize
-
-	// update sample data
-	stats.sample.TotalBytes += int64(nBytes)
-	if stats.sample.FirstPacketClientReadTime == 0 {
-		stats.sample.FirstPacketClientReadTime = clientReadTime
-	}
-	stats.sample.LastPacketClientReadTime = clientReadTime
 }
 
-// trackFrame handles frame boundary detection and finalization.
-// Must be called before ring buffer insertion so that frameComplete
-// is populated before the new timestamp enters the buffer.
-func (stats *FrameStatistics) trackFrame(clientReadTime int64, seqNo uint16, rtpTimestamp uint32, nBytes int) {
-	if stats.currentFrame == nil {
-		stats.currentFrame = &pendingFrame{
-			rtpTimestamp: rtpTimestamp,
-			firstArrival: clientReadTime,
-			lastArrival:  clientReadTime,
-			firstSeqNo:   seqNo,
-			nextSeqNo:    seqNo + 1,
-			packetCount:  1,
-			totalBytes:   nBytes,
-			complete:     true,
-		}
+func (stats *FrameStatistics) Tick(nowUS int64) {
+	if !stats.hasInOrderPacket {
 		return
 	}
-
-	if rtpTimestamp != stats.currentFrame.rtpTimestamp {
-		// new frame — finalize previous
-		stats.finalizeFrame(stats.currentFrame)
-
-		stats.currentFrame = &pendingFrame{
-			rtpTimestamp: rtpTimestamp,
-			firstArrival: clientReadTime,
-			lastArrival:  clientReadTime,
-			firstSeqNo:   seqNo,
-			nextSeqNo:    seqNo + 1,
-			packetCount:  1,
-			totalBytes:   nBytes,
-			complete:     true,
-		}
-		return
+	stats.requestKeyframe(nowUS)
+	for nowUS-stats.intervalStart >= DefaultIntervalUS {
+		stats.updateInterval(stats.intervalStart + DefaultIntervalUS)
 	}
-
-	// same frame — accumulate
-	stats.currentFrame.acceptSequence(seqNo)
-	stats.currentFrame.lastArrival = clientReadTime
-	stats.currentFrame.packetCount++
-	stats.currentFrame.totalBytes += nBytes
 }
 
-func (f *pendingFrame) acceptSequence(seq uint16) {
-	if f.seen == nil && seq == f.nextSeqNo {
-		f.nextSeqNo++
+func (stats *FrameStatistics) requestKeyframe(nowUS int64) {
+	if stats.onFrameLost == nil || nowUS-stats.lastPacketArrival >= 5_000_000 {
 		return
 	}
-	if f.seen == nil {
-		f.seen = make(map[uint16]struct{}, f.packetCount+1)
-		for i := 0; i < f.packetCount; i++ {
-			f.seen[f.firstSeqNo+uint16(i)] = struct{}{}
+	keyframeWait := int64(3_000_000)
+	if stats.framesComplete == 0 {
+		keyframeWait = 200_000
+	}
+	for _, picture := range stats.pending {
+		if picture.key && nowUS-picture.lastArrival < keyframeWait {
+			return
 		}
 	}
-	f.seen[seq] = struct{}{}
-	if int16(seq-f.firstSeqNo) < 0 {
-		f.firstSeqNo = seq
+	if (nowUS-stats.lastDecodable >= keyframeWait || (stats.framesComplete == 0 && stats.hasAssembledNonKey)) &&
+		(!stats.hasKeyframeRequest || nowUS-stats.lastKeyframeRequest >= 200_000) {
+		stats.lastKeyframeRequest = nowUS
+		stats.hasKeyframeRequest = true
+		stats.onFrameLost(nowUS * 1000)
 	}
-	if int16(seq-f.nextSeqNo) >= 0 {
-		f.nextSeqNo = seq + 1
-	}
-	f.complete = len(f.seen) == int(uint16(f.nextSeqNo-f.firstSeqNo))
 }
 
-// finalizeFrame records completeness and computes frame-level jitter.
-func (stats *FrameStatistics) finalizeFrame(f *pendingFrame) {
-	// record completeness
-	stats.frameComplete[f.rtpTimestamp] = f.complete
+func (stats *FrameStatistics) updateLayerResolutions(payloadDesc *vp9.PayloadDescriptor) {
+	n := int(payloadDesc.SSNumLayers)
+	if n > vp9.MaxSSLayers {
+		n = vp9.MaxSSLayers
+	}
+	for i := 0; i < n; i++ {
+		stats.layerWidth[i] = payloadDesc.SSWidths[i]
+		stats.layerHeight[i] = payloadDesc.SSHeights[i]
+	}
+	for i := n; i < vp9.MaxSSLayers; i++ {
+		stats.layerWidth[i] = 0
+		stats.layerHeight[i] = 0
+	}
+}
 
-	if f.complete {
-		stats.framesComplete++
-	} else {
-		stats.framesLost++
-		if stats.onFrameLost != nil {
-			stats.onFrameLost(f.lastArrival * 1000) // convert µs → ns
+func (stats *FrameStatistics) updateOrderAndJitter(arrivalUS int64, seqNo uint16, rtpTimestamp uint32) (inOrder bool) {
+	if !stats.hasInOrderPacket {
+		stats.hasInOrderPacket = true
+		stats.recvSeqMax = int64(seqNo)
+		stats.inOrderPackets = 1
+		stats.lastInOrderArrival = arrivalUS
+		stats.lastInOrderRTPTimestamp = rtpTimestamp
+		return true
+	}
+
+	delta := int16(seqNo - uint16(stats.recvSeqMax))
+	if delta <= 0 {
+		return false
+	}
+	stats.recvSeqMax += int64(delta)
+	stats.inOrderPackets++
+
+	dR := float64(arrivalUS - stats.lastInOrderArrival)
+	tsDiff := int32(rtpTimestamp - stats.lastInOrderRTPTimestamp)
+	dS := float64(tsDiff) * 1_000_000.0 / float64(rtpClockRate)
+	d := dR - dS
+
+	if d < jitterMaxDiffUS && d > -jitterMaxDiffUS {
+		absD := math.Abs(d)
+		stats.packetJitterUS += (absD - stats.packetJitterUS) * frameJitterGain
+	}
+	if rtpTimestamp != stats.lastInOrderRTPTimestamp && stats.inOrderPackets > 1 {
+		// Chromium rounds arrival deltas to RTP ticks and keeps jitter in Q4;
+		// the report discards the fractional tick bits.
+		receiveDiffRTP := uint32(((arrivalUS-stats.lastInOrderArrival)*int64(rtpClockRate) + 500_000) / 1_000_000)
+		diff := int32(receiveDiffRTP - (rtpTimestamp - stats.lastInOrderRTPTimestamp))
+		if diff < 5*rtpClockRate && diff > -5*rtpClockRate {
+			if diff < 0 {
+				diff = -diff
+			}
+			stats.frameJitterQ4 += ((diff << 4) - stats.frameJitterQ4 + 8) >> 4
 		}
 	}
 
-	// if buffer is initialized and this frame is in the buffer, update decoder count
-	if stats.initialized {
-		if _, inBuffer := stats.rtpTimestamps[f.rtpTimestamp]; inBuffer && f.complete {
-			stats.uniqueCompleteFrames++
+	stats.lastInOrderArrival = arrivalUS
+	stats.lastInOrderRTPTimestamp = rtpTimestamp
+	return true
+}
+
+func (stats *FrameStatistics) updateInterval(clientReadTime int64) {
+	elapsedUS := clientReadTime - stats.intervalStart
+	if elapsedUS < DefaultIntervalUS || elapsedUS <= 0 {
+		return
+	}
+	seconds := float64(elapsedUS) / 1_000_000.0
+	stats.lastIntervalBitrate = float32(float64(stats.intervalBytes*8) / seconds)
+	stats.lastIntervalFPS = float32(float64(stats.intervalFrames) / seconds)
+	stats.lastIntervalStartUS = stats.intervalStart
+	stats.lastIntervalEndUS = clientReadTime
+	stats.intervalStart = clientReadTime
+	stats.intervalBytes = 0
+	stats.intervalFrames = 0
+}
+
+func (stats *FrameStatistics) trackPicture(clientReadTime int64, seqNo uint16, rtpTimestamp uint32, desc *vp9.PayloadDescriptor, marker bool) {
+	picture := stats.pending[rtpTimestamp]
+	mask := uint16(127)
+	if desc.M != 0 {
+		mask = 32767
+	}
+	if picture == nil {
+		picture = &pendingPicture{rtpTimestamp: rtpTimestamp, tid: desc.TID,
+			flexible: desc.F != 0, hasPictureID: desc.I != 0, pictureID: desc.PictureID, pictureMask: mask}
+		stats.pending[rtpTimestamp] = picture
+		index := len(stats.pendingOrder)
+		for index > 0 && int32(rtpTimestamp-stats.pendingOrder[index-1]) < 0 {
+			index--
+		}
+		stats.pendingOrder = append(stats.pendingOrder, 0)
+		copy(stats.pendingOrder[index+1:], stats.pendingOrder[index:])
+		stats.pendingOrder[index] = rtpTimestamp
+	}
+	if picture.flexible && (desc.I == 0 || desc.F == 0 || desc.PictureID != picture.pictureID || mask != picture.pictureMask) {
+		picture.invalidRefs = true
+	}
+	picture.lastArrival = clientReadTime
+	if desc.L != 0 {
+		picture.tid = desc.TID
+		if desc.F == 0 {
+			picture.hasTL0, picture.tl0 = true, desc.TL0PicIdx
 		}
 	}
-
-	// frame jitter — RFC 3550 style: D = (Rj-Ri) - (Sj-Si)
-	// Uses RTP timestamps to compensate for expected timing changes (e.g. layer switches).
-	if stats.hasPrevFrame {
-		dR := float64(f.firstArrival - stats.prevFrameFirstArrival)                               // µs
-		dS := float64(int32(f.rtpTimestamp-stats.prevFrameRTPTimestamp)) * 1_000_000.0 / 90_000.0 // RTP ticks -> µs
-		d := dR - dS
-		if d < 0 {
-			d = -d
-		}
-		stats.frameJitterUS += (d - stats.frameJitterUS) * frameJitterGain
+	picture.marker = picture.marker || marker
+	if desc.SID > picture.maxSID {
+		picture.maxSID = desc.SID
 	}
+	layer := &picture.layers[desc.SID]
+	if layer.received == nil {
+		layer.received = make(map[uint16]struct{})
+	}
+	if _, exists := layer.received[seqNo]; exists {
+		return
+	}
+	layer.received[seqNo] = struct{}{}
+	if desc.B != 0 {
+		layer.beginSeq = seqNo
+		layer.hasBegin = true
+		layer.predicted = desc.P != 0
+		layer.interLayer = desc.DBit != 0
+		layer.numRefs, layer.refs = desc.NumRefs, desc.PDiff
+		if desc.SID == 0 {
+			picture.key = desc.P == 0
+		}
+	}
+	if desc.E != 0 {
+		layer.endSeq = seqNo
+		layer.hasEnd = true
+	}
+}
 
-	stats.prevFrameFirstArrival = f.firstArrival
-	stats.prevFrameRTPTimestamp = f.rtpTimestamp
-	stats.hasPrevFrame = true
+func (picture *pendingPicture) decodableSID() int {
+	sid := -1
+	for i := 0; i <= int(picture.maxSID); i++ {
+		layer := &picture.layers[i]
+		if !layer.hasBegin || !layer.hasEnd || len(layer.received) != int(uint16(layer.endSeq-layer.beginSeq))+1 {
+			break
+		}
+		if i > 0 && layer.beginSeq != picture.layers[i-1].endSeq+1 {
+			break
+		}
+		sid = i
+	}
+	return sid
+}
+
+func (stats *FrameStatistics) finalizePictures(now int64, incomingTimestamp uint32) {
+	if stats.framesComplete == 0 && !stats.hasAssembledNonKey {
+		for i, timestamp := range stats.pendingOrder {
+			picture := stats.pending[timestamp]
+			if !picture.key && (picture.marker || i+1 < len(stats.pendingOrder)) && picture.decodableSID() == int(picture.maxSID) {
+				stats.hasAssembledNonKey = true
+				break
+			}
+		}
+	}
+	for len(stats.pendingOrder) > 0 {
+		picture := stats.pending[stats.pendingOrder[0]]
+		sid := picture.decodableSID()
+		complete := sid == int(picture.maxSID)
+		newer := len(stats.pendingOrder) > 1
+		if picture.flexible {
+			reference, reset := stats.flexibleReference(picture, sid, complete)
+			if reference.ready == 0 && len(stats.pendingOrder) <= 32 && (!newer || now-picture.lastArrival < 200_000) {
+				canAdvance := false
+				for _, timestamp := range stats.pendingOrder[1:] {
+					later := stats.pending[timestamp]
+					laterSID := later.decodableSID()
+					if !later.marker || laterSID != int(later.maxSID) {
+						continue
+					}
+					if later.flexible {
+						ready, _ := stats.flexibleReference(later, laterSID, true)
+						canAdvance = ready.ready != 0
+					} else {
+						canAdvance = later.key
+					}
+					if canAdvance {
+						break
+					}
+				}
+				if !canAdvance {
+					break
+				}
+			}
+			if reset {
+				stats.flexHistory = [128]referencePicture{}
+			}
+			stats.flexID, stats.flexRawID = reference.id, picture.pictureID
+			stats.hasFlexID = !picture.invalidRefs && picture.hasPictureID
+			stats.flexHistory[uint64(reference.id)&127] = reference
+			for i := range stats.spatialReady {
+				stats.spatialReady[i] = reference.ready&(1<<uint(i)) != 0
+			}
+			if reference.ready == 0 {
+				sid = -1
+			}
+		} else {
+			if complete {
+				if !picture.marker && !newer {
+					break
+				}
+			} else if len(stats.pendingOrder) <= 32 && (!newer || now-picture.lastArrival < 200_000) {
+				break
+			}
+			stats.hasFlexID = false
+			if picture.key {
+				stats.spatialReady = [vp9.MaxSSLayers]bool{}
+				stats.hasTL0 = false
+			}
+			if picture.hasTL0 {
+				expected := stats.lastTL0
+				if picture.tid == 0 {
+					expected++
+				}
+				if stats.hasTL0 && picture.tl0 != expected {
+					stats.spatialReady = [vp9.MaxSSLayers]bool{}
+				}
+				if picture.tid == 0 {
+					stats.hasTL0, stats.lastTL0 = true, picture.tl0
+				}
+			}
+			for i := range stats.spatialReady {
+				if picture.tid == 0 && i > sid {
+					stats.spatialReady[i] = false
+				}
+				if complete && i <= sid && !picture.layers[i].predicted && (i == 0 || stats.spatialReady[i-1]) {
+					stats.spatialReady[i] = true
+				}
+			}
+			for i := 0; i <= sid; i++ {
+				if !stats.spatialReady[i] {
+					sid = i - 1
+					break
+				}
+			}
+		}
+
+		decodable := sid >= 0
+		if !stats.initialized || stats.rtpTimestamps[picture.rtpTimestamp] > 0 || picture.rtpTimestamp == incomingTimestamp {
+			stats.frameComplete[picture.rtpTimestamp] = decodable
+		}
+		if decodable {
+			stats.framesComplete++
+			stats.intervalFrames++
+			stats.lastDecodable = now
+			stats.lastFrameSID = uint8(sid)
+			stats.frameWidth = stats.layerWidth[sid]
+			stats.frameHeight = stats.layerHeight[sid]
+			if stats.initialized && stats.rtpTimestamps[picture.rtpTimestamp] > 0 {
+				stats.uniqueCompleteFrames++
+			}
+		} else {
+			stats.framesLost++
+		}
+		stats.finalizedTimestamp, stats.hasFinalizedPicture = picture.rtpTimestamp, true
+		delete(stats.pending, picture.rtpTimestamp)
+		stats.pendingOrder = stats.pendingOrder[1:]
+	}
+}
+
+// Infers continuity of complete marked units within one PictureID epoch, not decoding.
+func (stats *FrameStatistics) flexibleReference(picture *pendingPicture, assembledSID int, complete bool) (referencePicture, bool) {
+	delta := (picture.pictureID - (stats.flexRawID & picture.pictureMask)) & picture.pictureMask
+	reset := !stats.hasFlexID || picture.key || delta == 0 || picture.invalidRefs || !picture.hasPictureID
+	id := int64(picture.pictureID)
+	if !reset {
+		id = stats.flexID + int64(delta)
+	}
+	if picture.invalidRefs || !picture.hasPictureID {
+		return referencePicture{id: id}, reset
+	}
+	var ready uint8
+	for i := 0; i <= assembledSID; i++ {
+		layer := &picture.layers[i]
+		valid := complete && picture.marker && (!layer.interLayer || (i > 0 && ready&(1<<uint(i-1)) != 0))
+		if layer.predicted {
+			valid = valid && !reset && layer.numRefs > 0 && layer.numRefs <= 3
+			for j, diff := range layer.refs[:min(layer.numRefs, 3)] {
+				for _, previous := range layer.refs[:j] {
+					valid = valid && previous != diff
+				}
+				refID := id - int64(diff)
+				ref := stats.flexHistory[uint64(refID)&127]
+				valid = valid && diff != 0 && ref.id == refID && ref.ready&(1<<uint(i)) != 0
+			}
+		}
+		if valid {
+			ready |= 1 << uint(i)
+		}
+	}
+	if ready != uint8((1<<uint(picture.maxSID+1))-1) {
+		ready = 0
+	}
+	return referencePicture{id: id, ready: ready}, reset
 }
 
 func (stats *FrameStatistics) bufferGrowthPhase() {
@@ -516,7 +806,9 @@ func (stats *FrameStatistics) TakeSample(sample *VideoQualitySample) {
 	if stats.len < stats.bufferSize {
 		*sample = VideoQualitySample{
 			SequenceNo: stats.sampleSequenceNo,
+			Sample:     stats.sample,
 		}
+		stats.fillBufferIndependent(sample)
 		return
 	}
 
@@ -557,13 +849,26 @@ func (stats *FrameStatistics) TakeSample(sample *VideoQualitySample) {
 	sample.DecoderBufferFPS = stats.latestDecoderBufferFPS
 	sample.EstimatedDecoderFPS = int(math.Ceil(float64(sample.DecoderSmoothFPS))) - 2
 
+	stats.fillBufferIndependent(sample)
+}
+
+func (stats *FrameStatistics) fillBufferIndependent(sample *VideoQualitySample) {
 	// jitter
-	sample.FrameJitterUS = stats.frameJitterUS
+	sample.FrameJitterUS = float64(stats.frameJitterQ4>>4) * 1_000_000 / float64(rtpClockRate)
 	sample.PacketJitterUS = stats.packetJitterUS
 
 	// frame counts
 	sample.FramesComplete = stats.framesComplete
 	sample.FramesLost = stats.framesLost
+
+	sample.IntervalBitrate = stats.lastIntervalBitrate
+	sample.IntervalFPS = stats.lastIntervalFPS
+	sample.IntervalStartUS = stats.lastIntervalStartUS
+	sample.IntervalEndUS = stats.lastIntervalEndUS
+
+	sample.FrameWidth = stats.frameWidth
+	sample.FrameHeight = stats.frameHeight
+	sample.FrameSID = stats.lastFrameSID
 }
 
 // EndSample must be called if your data in TakeSample was successfully published,

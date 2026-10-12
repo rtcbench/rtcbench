@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 
 	"github.com/google/uuid"
@@ -67,6 +68,7 @@ func (c *Client) getJSON(path string) (map[string]any, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	defer io.Copy(io.Discard, resp.Body)
 
 	var out map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
@@ -85,6 +87,7 @@ func (c *Client) postJSON(path string, body any) (*JanusMsg, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	defer io.Copy(io.Discard, resp.Body)
 
 	var msg JanusMsg
 	if err := json.NewDecoder(resp.Body).Decode(&msg); err != nil {
@@ -168,6 +171,7 @@ func (c *Client) LongPoll(ctx context.Context, sessionID int64) ([]*JanusMsg, er
 		return nil, err
 	}
 	defer resp.Body.Close()
+	defer io.Copy(io.Discard, resp.Body)
 
 	var msgs []*JanusMsg
 	if err := json.NewDecoder(resp.Body).Decode(&msgs); err != nil {

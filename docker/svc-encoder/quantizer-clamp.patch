@@ -1,0 +1,16 @@
+In CBR mode the example's vpx_svc_init overrides the encoder's rate control settings with
+libvpx's SVC defaults, which match Chromium's (libvpx_vp9_encoder.cc: minimum quantizer 2,
+undershoot and overshoot 50 %, 500/600/1000 ms buffers) except for the maximum quantizer,
+56 (base_q_idx 224) where Chromium uses 52 (208). The ladder is encoded with Chromium's.
+
+--- a/examples/svc_encodeframe.c
++++ b/examples/svc_encodeframe.c
+@@ -492,7 +492,7 @@
+   if (enc_cfg->rc_end_usage == VPX_CBR) {
+     enc_cfg->rc_resize_allowed = 0;
+     enc_cfg->rc_min_quantizer = 2;
+-    enc_cfg->rc_max_quantizer = 56;
++    enc_cfg->rc_max_quantizer = 52;
+     enc_cfg->rc_undershoot_pct = 50;
+     enc_cfg->rc_overshoot_pct = 50;
+     enc_cfg->rc_buf_initial_sz = 500;

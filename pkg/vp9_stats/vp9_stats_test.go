@@ -5,6 +5,7 @@ import (
 	"log"
 	"math"
 	"math/rand"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -31,6 +32,17 @@ type testPacket struct {
 type testBigPacket struct {
 	testPacket
 	payload [paySize]byte
+}
+
+func acceptFramePacket(stats *FrameStatistics, pd *vp9.PayloadDescriptor, arrival int64, seq uint16, timestamp uint32, size, index, count int) {
+	pd.B, pd.E = 0, 0
+	if index == 0 {
+		pd.B = 1
+	}
+	if index == count-1 {
+		pd.E = 1
+	}
+	stats.AcceptPacket(arrival, seq, timestamp, size, pd, pd.E != 0)
 }
 
 func withRandomPayloads(testPackets []testPacket) []testBigPacket {
@@ -113,6 +125,12 @@ func createTestPackets1080p25fps(seconds int) []testPacket {
 				SID: maxLayerSpatialID,
 				TID: maxLayerTemporalID,
 			},
+		}
+		if i%int(ppf_) == 0 {
+			pkts[i].payloadDesc.B = 1
+		}
+		if i%int(ppf_) == int(ppf_)-1 {
+			pkts[i].payloadDesc.E = 1
 		}
 		seqNo++
 		tpp_ := tpp
@@ -243,7 +261,7 @@ func TestFrameStatistics_AcceptPacketAndTakeSample_SimpleVideos(t *testing.T) {
 		}
 
 		for _, pkt := range testPackets {
-			stats.AcceptPacket(pkt.clientReadTime, pkt.seqNo, pkt.rtpTimestamp, pkt.nBytes, &pkt.payloadDesc)
+			stats.AcceptPacket(pkt.clientReadTime, pkt.seqNo, pkt.rtpTimestamp, pkt.nBytes, &pkt.payloadDesc, pkt.payloadDesc.E != 0)
 			stats.TakeSample(&sample)
 			stats.EndSample()
 			checkSample()
@@ -267,7 +285,7 @@ func TestFrameStatistics_CustomBufferSize(t *testing.T) {
 		initialized := false
 		var lastSample VideoQualitySample
 		for _, pkt := range testPackets {
-			stats.AcceptPacket(pkt.clientReadTime, pkt.seqNo, pkt.rtpTimestamp, pkt.nBytes, &pkt.payloadDesc)
+			stats.AcceptPacket(pkt.clientReadTime, pkt.seqNo, pkt.rtpTimestamp, pkt.nBytes, &pkt.payloadDesc, pkt.payloadDesc.E != 0)
 			stats.TakeSample(&sample)
 			stats.EndSample()
 
@@ -347,7 +365,7 @@ func TestFrameStatistics_EndSample_Resets(t *testing.T) {
 	testPackets := createTestPackets1080p25fps(2)
 
 	for _, pkt := range testPackets {
-		stats.AcceptPacket(pkt.clientReadTime, pkt.seqNo, pkt.rtpTimestamp, pkt.nBytes, &pkt.payloadDesc)
+		stats.AcceptPacket(pkt.clientReadTime, pkt.seqNo, pkt.rtpTimestamp, pkt.nBytes, &pkt.payloadDesc, pkt.payloadDesc.E != 0)
 	}
 
 	var sample VideoQualitySample
@@ -387,7 +405,7 @@ func TestFrameStatistics_Initialized_Boundary(t *testing.T) {
 
 	// Feed 63 packets (one less than bufferSize)
 	for i := 0; i < bufferSize-1; i++ {
-		stats.AcceptPacket(baseTime+int64(i)*1000, seqNo, rtpTS, 100, &pd)
+		stats.AcceptPacket(baseTime+int64(i)*1000, seqNo, rtpTS, 100, &pd, false)
 		seqNo++
 		rtpTS += 3600 // increment per packet
 	}
@@ -397,7 +415,7 @@ func TestFrameStatistics_Initialized_Boundary(t *testing.T) {
 	}
 
 	// Feed the 64th packet
-	stats.AcceptPacket(baseTime+int64(bufferSize-1)*1000, seqNo, rtpTS, 100, &pd)
+	stats.AcceptPacket(baseTime+int64(bufferSize-1)*1000, seqNo, rtpTS, 100, &pd, false)
 
 	if !stats.Initialized() {
 		t.Fatalf("expected Initialized() == true after %d packets (bufferSize=%d)", bufferSize, bufferSize)
@@ -418,7 +436,7 @@ func TestFrameStatistics_TakeSample_BeforeInitialized(t *testing.T) {
 
 	// Feed only 10 packets (well below the 768 buffer size)
 	for i := 0; i < 10; i++ {
-		stats.AcceptPacket(baseTime+int64(i)*1000, seqNo, rtpTS, 200, &pd)
+		stats.AcceptPacket(baseTime+int64(i)*1000, seqNo, rtpTS, 200, &pd, false)
 		seqNo++
 		rtpTS += 3600
 	}
@@ -452,7 +470,8 @@ func TestFrameStatistics_DecoderFPS_PerfectStream(t *testing.T) {
 
 	var sample VideoQualitySample
 	for _, pkt := range testPackets {
-		stats.AcceptPacket(pkt.clientReadTime, pkt.seqNo, pkt.rtpTimestamp, pkt.nBytes, &pkt.payloadDesc)
+		pkt.payloadDesc.SID = 0
+		stats.AcceptPacket(pkt.clientReadTime, pkt.seqNo, pkt.rtpTimestamp, pkt.nBytes, &pkt.payloadDesc, pkt.payloadDesc.E != 0)
 	}
 
 	stats.TakeSample(&sample)
@@ -483,7 +502,7 @@ func TestFrameStatistics_DecoderFPS_PerfectStream(t *testing.T) {
 func TestFrameStatistics_DecoderFPS_WithLoss(t *testing.T) {
 	stats := NewFrameStatistics(128) // smaller buffer for faster init
 	pd := vp9.PayloadDescriptor{
-		SID: maxLayerSpatialID,
+		SID: 0, P: 1,
 		TID: maxLayerTemporalID,
 	}
 
@@ -501,11 +520,12 @@ func TestFrameStatistics_DecoderFPS_WithLoss(t *testing.T) {
 	var seqNo uint16 = 0
 	var rtpTS uint32 = 1000
 
-	lostFrames := 0
-	completeFrames := 0
-
 	for f := 0; f < nFrames; f++ {
 		dropPacket := (f%10 == 5) // drop 1 packet in every 10th frame (at frame index 5, 15, 25, ...)
+		pd.P, pd.TID = 1, maxLayerTemporalID
+		if f == 0 {
+			pd.P, pd.TID = 0, 0
+		}
 
 		for p := 0; p < ppf; p++ {
 			pktTime := baseTime + int64(f)*frameTimeUS + int64(p)*pktTimeUS
@@ -516,14 +536,8 @@ func TestFrameStatistics_DecoderFPS_WithLoss(t *testing.T) {
 				continue
 			}
 
-			stats.AcceptPacket(pktTime, seqNo, rtpTS, paySize, &pd)
+			acceptFramePacket(stats, &pd, pktTime, seqNo, rtpTS, paySize, p, ppf)
 			seqNo++
-		}
-
-		if dropPacket {
-			lostFrames++
-		} else {
-			completeFrames++
 		}
 
 		rtpTS += tpf
@@ -555,23 +569,144 @@ func TestFrameStatistics_DecoderFPS_WithLoss(t *testing.T) {
 	}
 }
 
-// TestFrameStatistics_FrameJitter_PerfectStream verifies that with perfectly spaced frames,
-// frame jitter converges to near zero.
 func TestFrameStatistics_FrameJitter_PerfectStream(t *testing.T) {
-	stats := NewFrameStatistics(DefaultStatsBufferSize)
-	testPackets := createTestPackets1080p25fps(30) // 30 seconds for EWMA to converge
+	stats := NewFrameStatistics(128)
+	pd := vp9.PayloadDescriptor{SID: 0, P: 1, TID: maxLayerTemporalID}
 
-	for _, pkt := range testPackets {
-		stats.AcceptPacket(pkt.clientReadTime, pkt.seqNo, pkt.rtpTimestamp, pkt.nBytes, &pkt.payloadDesc)
+	baseTime := time.Now().UnixMicro()
+	const (
+		ppf         = 4
+		frameTimeUS = int64(40000)
+		tpf         = uint32(3600)
+		nFrames     = 300
+	)
+
+	var seqNo uint16
+	var rtpTS uint32 = 1000
+	for f := 0; f < nFrames; f++ {
+		for p := 0; p < ppf; p++ {
+			acceptFramePacket(stats, &pd, baseTime+int64(f)*frameTimeUS+int64(p)*50, seqNo, rtpTS, paySize, p, ppf)
+			seqNo++
+		}
+		rtpTS += tpf
 	}
 
 	var sample VideoQualitySample
 	stats.TakeSample(&sample)
 
-	// With perfectly even spacing, frame jitter should converge near zero.
-	// Allow tolerance for integer rounding of both µs arrival times and RTP ticks.
-	if sample.FrameJitterUS > 200.0 {
-		t.Fatalf("expected FrameJitterUS ≈ 0 for perfect stream, got %f", sample.FrameJitterUS)
+	if sample.FrameJitterUS > 300.0 {
+		t.Fatalf("expected FrameJitterUS <= 300us for burst-delivered stream, got %f", sample.FrameJitterUS)
+	}
+}
+
+func TestFrameStatistics_FrameJitter_ChromiumSemantics(t *testing.T) {
+	stats := NewFrameStatistics(128)
+	pd := vp9.PayloadDescriptor{SID: 0, P: 1, TID: maxLayerTemporalID}
+
+	baseTime := time.Now().UnixMicro()
+	const (
+		ppf         = 4
+		frameTimeUS = int64(40000)
+		pktTimeUS   = frameTimeUS / ppf
+		tpf         = uint32(3600)
+		nFrames     = 400
+	)
+
+	var seqNo uint16
+	var rtpTS uint32 = 1000
+	for f := 0; f < nFrames; f++ {
+		for p := 0; p < ppf; p++ {
+			acceptFramePacket(stats, &pd, baseTime+int64(f)*frameTimeUS+int64(p)*pktTimeUS, seqNo, rtpTS, paySize, p, ppf)
+			seqNo++
+		}
+		rtpTS += tpf
+	}
+
+	var sample VideoQualitySample
+	stats.TakeSample(&sample)
+
+	want := float64(frameTimeUS - pktTimeUS)
+	if math.Abs(sample.FrameJitterUS-want) > 500 {
+		t.Fatalf("expected Chromium-style FrameJitterUS ≈ %.0f, got %f", want, sample.FrameJitterUS)
+	}
+
+	if sample.PacketJitterUS <= 0 {
+		t.Fatalf("expected PacketJitterUS > 0, got %f", sample.PacketJitterUS)
+	}
+}
+
+func TestFrameStatistics_JitterFixedPointAndPacketReference(t *testing.T) {
+	stats := NewFrameStatistics(128)
+	pd := vp9.PayloadDescriptor{B: 1}
+	trace := []struct {
+		arrivalUS int64
+		seq       uint16
+		timestamp uint32
+		frameQ4   int32
+		packetUS  float64
+	}{
+		{1_000_000, 65533, 4294965248, 0, 0},
+		{1_000_150, 65534, 4294965248, 0, 9.375},
+		{1_040_006, 65535, 1552, 13, 17.7890625},
+		{1_040_020, 65534, 4294965248, 13, 17.7890625},
+		{1_040_333, 0, 1552, 13, 37.114746093750},
+		{1_085_557, 1, 5152, 482, 361.295074462891},
+		{1_086_000, 1, 5152, 482, 361.295074462891},
+		{1_120_223, 2, 8752, 932, 672.089132308960},
+		{6_160_223, 3, 12352, 932, 672.089132308960},
+		{6_200_218, 4, 15952, 874, 630.396061539650},
+		{6_240_218, 5, 469552, 874, 630.396061539650},
+	}
+	for i, packet := range trace {
+		stats.AcceptPacket(packet.arrivalUS, packet.seq, packet.timestamp, 100, &pd, false)
+		var sample VideoQualitySample
+		stats.TakeSample(&sample)
+		wantUS := float64(packet.frameQ4>>4) * 1_000_000 / 90_000
+		if stats.frameJitterQ4 != packet.frameQ4 || sample.FrameJitterUS != wantUS {
+			t.Fatalf("packet %d frame jitter: Q4=%d us=%f, want Q4=%d us=%f", i, stats.frameJitterQ4, sample.FrameJitterUS, packet.frameQ4, wantUS)
+		}
+		if math.Abs(sample.PacketJitterUS-packet.packetUS) > 1e-9 {
+			t.Fatalf("packet %d packet jitter: got %.12f, want %.12f", i, sample.PacketJitterUS, packet.packetUS)
+		}
+	}
+}
+
+func TestFrameStatistics_FrameJitter_IgnoresOutOfOrder(t *testing.T) {
+	stats := NewFrameStatistics(128)
+	pd := vp9.PayloadDescriptor{SID: 0, P: 1, TID: maxLayerTemporalID}
+
+	baseTime := time.Now().UnixMicro()
+	const (
+		ppf         = 4
+		frameTimeUS = int64(40000)
+		tpf         = uint32(3600)
+	)
+
+	var seqNo uint16
+	var rtpTS uint32 = 1000
+	feedFrame := func(f int) {
+		for p := 0; p < ppf; p++ {
+			acceptFramePacket(stats, &pd, baseTime+int64(f)*frameTimeUS+int64(p)*50, seqNo, rtpTS, paySize, p, ppf)
+			seqNo++
+		}
+		rtpTS += tpf
+	}
+	for f := 0; f < 100; f++ {
+		feedFrame(f)
+	}
+	before := stats.frameJitterQ4
+
+	stats.AcceptPacket(baseTime+100*frameTimeUS, seqNo-uint16(30*ppf), rtpTS-30*tpf, paySize, &pd, false)
+	if stats.frameJitterQ4 != before {
+		t.Fatalf("out-of-order packet changed frame jitter: before=%d after=%d", before, stats.frameJitterQ4)
+	}
+
+	feedFrame(100)
+	feedFrame(101)
+	var sample VideoQualitySample
+	stats.TakeSample(&sample)
+	if sample.FrameJitterUS > 500 {
+		t.Fatalf("expected jitter to stay near zero after retransmission, got %f", sample.FrameJitterUS)
 	}
 }
 
@@ -580,7 +715,7 @@ func TestFrameStatistics_FrameJitter_PerfectStream(t *testing.T) {
 func TestFrameStatistics_FrameJitter_WithVariance(t *testing.T) {
 	stats := NewFrameStatistics(128)
 	pd := vp9.PayloadDescriptor{
-		SID: maxLayerSpatialID,
+		SID: 0, P: 1,
 		TID: maxLayerTemporalID,
 	}
 
@@ -589,7 +724,6 @@ func TestFrameStatistics_FrameJitter_WithVariance(t *testing.T) {
 	const (
 		ppf         = 4
 		frameTimeUS = 40000 // 25fps
-		pktTimeUS   = frameTimeUS / ppf
 		tpf         = 3600
 		nFrames     = 200
 	)
@@ -604,8 +738,8 @@ func TestFrameStatistics_FrameJitter_WithVariance(t *testing.T) {
 		frameStart := baseTime + int64(f)*frameTimeUS + jitterUS
 
 		for p := 0; p < ppf; p++ {
-			pktTime := frameStart + int64(p)*pktTimeUS
-			stats.AcceptPacket(pktTime, seqNo, rtpTS, paySize, &pd)
+			pktTime := frameStart + int64(p)*50
+			acceptFramePacket(stats, &pd, pktTime, seqNo, rtpTS, paySize, p, ppf)
 			seqNo++
 		}
 		rtpTS += tpf
@@ -625,44 +759,26 @@ func TestFrameStatistics_FrameJitter_WithVariance(t *testing.T) {
 	}
 }
 
-// TestFrameStatistics_FrameCompleteness_SequenceGap verifies that a gap in sequence numbers
-// within a frame marks it as incomplete.
 func TestFrameStatistics_FrameCompleteness_SequenceGap(t *testing.T) {
 	stats := NewFrameStatistics(64)
-	pd := vp9.PayloadDescriptor{
-		SID: maxLayerSpatialID,
-		TID: maxLayerTemporalID,
+	pd := vp9.PayloadDescriptor{B: 1}
+	stats.AcceptPacket(1000, 0, 1000, 100, &pd, false)
+	pd.B, pd.E = 0, 1
+	stats.AcceptPacket(1100, 1, 1000, 100, &pd, true)
+	pd.P, pd.TID = 1, 2
+	pd.B, pd.E = 1, 0
+	stats.AcceptPacket(41000, 2, 4600, 100, &pd, false)
+	pd.B, pd.E = 0, 1
+	stats.AcceptPacket(41100, 4, 4600, 100, &pd, true)
+	pd.B, pd.E = 1, 1
+	stats.AcceptPacket(81000, 5, 8200, 100, &pd, true)
+	if stats.framesComplete != 1 || stats.framesLost != 0 {
+		t.Fatalf("pictures finalized before reorder deadline: complete=%d lost=%d", stats.framesComplete, stats.framesLost)
 	}
-
-	baseTime := time.Now().UnixMicro()
-
-	// Frame 1: packets seq 0,1,2 (complete)
-	var rtpTS uint32 = 1000
-	stats.AcceptPacket(baseTime, 0, rtpTS, 100, &pd)
-	stats.AcceptPacket(baseTime+100, 1, rtpTS, 100, &pd)
-	stats.AcceptPacket(baseTime+200, 2, rtpTS, 100, &pd)
-
-	// Frame 2: packets seq 3,5 (gap — missing seq 4)
-	rtpTS = 4600
-	stats.AcceptPacket(baseTime+40000, 3, rtpTS, 100, &pd)
-	stats.AcceptPacket(baseTime+40100, 5, rtpTS, 100, &pd) // seq 5, expected 4
-
-	// Frame 3: packets seq 6,7 (complete — triggers finalization of frame 2)
-	rtpTS = 8200
-	stats.AcceptPacket(baseTime+80000, 6, rtpTS, 100, &pd)
-	stats.AcceptPacket(baseTime+80100, 7, rtpTS, 100, &pd)
-
-	// Frame 4: trigger finalization of frame 3 by starting frame 4
-	rtpTS = 11800
-	stats.AcceptPacket(baseTime+120000, 8, rtpTS, 100, &pd)
-
-	// At this point: frame 1 complete, frame 2 incomplete, frame 3 complete
-	// (frame 4 is still in-progress, not finalized)
-	if stats.framesComplete != 2 {
-		t.Fatalf("expected framesComplete=2, got %d", stats.framesComplete)
-	}
-	if stats.framesLost != 1 {
-		t.Fatalf("expected framesLost=1, got %d", stats.framesLost)
+	pd.B, pd.E = 1, 0
+	stats.AcceptPacket(241100, 6, 11800, 100, &pd, false)
+	if stats.framesComplete != 2 || stats.framesLost != 1 {
+		t.Fatalf("after reorder deadline: complete=%d lost=%d", stats.framesComplete, stats.framesLost)
 	}
 }
 
@@ -671,7 +787,7 @@ func TestFrameStatistics_FrameCompleteness_SequenceGap(t *testing.T) {
 func TestFrameStatistics_FrameJitter_IgnoresCompleteness(t *testing.T) {
 	stats := NewFrameStatistics(128)
 	pd := vp9.PayloadDescriptor{
-		SID: maxLayerSpatialID,
+		SID: 0, P: 1,
 		TID: maxLayerTemporalID,
 	}
 
@@ -680,7 +796,6 @@ func TestFrameStatistics_FrameJitter_IgnoresCompleteness(t *testing.T) {
 	const (
 		ppf         = 4
 		frameTimeUS = int64(40000)
-		pktTimeUS   = frameTimeUS / ppf
 		tpf         = uint32(3600)
 		nFrames     = 150 // enough to fill 128-packet buffer and converge EWMA
 	)
@@ -693,29 +808,31 @@ func TestFrameStatistics_FrameJitter_IgnoresCompleteness(t *testing.T) {
 		dropPacket := (f%5 == 3)
 
 		for p := 0; p < ppf; p++ {
-			pktTime := baseTime + int64(f)*frameTimeUS + int64(p)*pktTimeUS
+			pktTime := baseTime + int64(f)*frameTimeUS + int64(p)*50
 
 			if dropPacket && p == 1 {
 				seqNo++ // skip
 				continue
 			}
 
-			stats.AcceptPacket(pktTime, seqNo, rtpTS, 100, &pd)
+			acceptFramePacket(stats, &pd, pktTime, seqNo, rtpTS, 100, p, ppf)
 			seqNo++
 		}
 		rtpTS += tpf
 	}
 
 	// Jitter should still be computed (near zero since timing is perfect)
-	if stats.frameJitterUS < 0 {
-		t.Fatalf("expected non-negative frameJitterUS, got %f", stats.frameJitterUS)
+	var sample VideoQualitySample
+	stats.TakeSample(&sample)
+	if sample.FrameJitterUS < 0 {
+		t.Fatalf("expected non-negative frameJitterUS, got %f", sample.FrameJitterUS)
 	}
 
 	// Even with packet loss, frames still arrive at regular intervals,
 	// so jitter should be very low
-	if stats.frameJitterUS > 200.0 {
-		t.Fatalf("expected low frameJitterUS for evenly-spaced frames (even with loss), got %f",
-			stats.frameJitterUS)
+	if sample.FrameJitterUS > 300.0 {
+		t.Fatalf("expected low frameJitterUS for burst-delivered frames (even with loss), got %f",
+			sample.FrameJitterUS)
 	}
 
 	// Verify we actually had some lost frames
@@ -729,7 +846,7 @@ func TestFrameStatistics_FrameJitter_IgnoresCompleteness(t *testing.T) {
 func TestFrameStatistics_DecoderFPS_SampleOutput(t *testing.T) {
 	stats := NewFrameStatistics(128)
 	pd := vp9.PayloadDescriptor{
-		SID: maxLayerSpatialID,
+		SID: 0, P: 1,
 		TID: maxLayerTemporalID,
 	}
 
@@ -747,9 +864,13 @@ func TestFrameStatistics_DecoderFPS_SampleOutput(t *testing.T) {
 	var rtpTS uint32 = 1000
 
 	for f := 0; f < nFrames; f++ {
+		pd.P, pd.TID = 1, maxLayerTemporalID
+		if f == 0 {
+			pd.P, pd.TID = 0, 0
+		}
 		for p := 0; p < ppf; p++ {
 			pktTime := baseTime + int64(f)*frameTimeUS + int64(p)*pktTimeUS
-			stats.AcceptPacket(pktTime, seqNo, rtpTS, paySize, &pd)
+			acceptFramePacket(stats, &pd, pktTime, seqNo, rtpTS, paySize, p, ppf)
 			seqNo++
 		}
 		rtpTS += tpf
@@ -784,47 +905,23 @@ func TestFrameStatistics_DecoderFPS_SampleOutput(t *testing.T) {
 	}
 	// Verify JSON contains new fields
 	for _, field := range []string{"dec_sm_fps", "dec_buf_fps", "est_dec_fps", "frame_jitter_us", "frames_complete", "frames_lost"} {
-		found := false
-		for i := 0; i <= len(s)-len(field); i++ {
-			if s[i:i+len(field)] == field {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !strings.Contains(s, field) {
 			t.Fatalf("expected String() to contain %q, got %s", field, s)
 		}
 	}
 }
 
-// TestFrameStatistics_SeqNoWrapAround verifies that uint16 sequence number wraparound
-// within a frame does not falsely mark the frame as incomplete.
 func TestFrameStatistics_SeqNoWrapAround(t *testing.T) {
 	stats := NewFrameStatistics(64)
-	pd := vp9.PayloadDescriptor{
-		SID: maxLayerSpatialID,
-		TID: maxLayerTemporalID,
-	}
-
-	baseTime := time.Now().UnixMicro()
-
-	// Frame spanning uint16 wraparound: seq 65534, 65535, 0, 1
-	var rtpTS uint32 = 1000
-	stats.AcceptPacket(baseTime, 65534, rtpTS, 100, &pd)
-	stats.AcceptPacket(baseTime+100, 65535, rtpTS, 100, &pd)
-	stats.AcceptPacket(baseTime+200, 0, rtpTS, 100, &pd) // wraps to 0
-	stats.AcceptPacket(baseTime+300, 1, rtpTS, 100, &pd)
-
-	// Start next frame to finalize the first
-	rtpTS = 4600
-	stats.AcceptPacket(baseTime+40000, 2, rtpTS, 100, &pd)
-
-	// The first frame should be complete — uint16 addition handles wraparound naturally
-	if stats.framesComplete != 1 {
-		t.Fatalf("expected framesComplete=1 after seqNo wraparound, got %d", stats.framesComplete)
-	}
-	if stats.framesLost != 0 {
-		t.Fatalf("expected framesLost=0 after seqNo wraparound, got %d", stats.framesLost)
+	pd := vp9.PayloadDescriptor{B: 1}
+	stats.AcceptPacket(1000, 65534, 1000, 100, &pd, false)
+	pd.B = 0
+	stats.AcceptPacket(1100, 65535, 1000, 100, &pd, false)
+	stats.AcceptPacket(1200, 0, 1000, 100, &pd, false)
+	pd.E = 1
+	stats.AcceptPacket(1300, 1, 1000, 100, &pd, true)
+	if stats.framesComplete != 1 || stats.framesLost != 0 {
+		t.Fatalf("sequence wraparound: complete=%d lost=%d", stats.framesComplete, stats.framesLost)
 	}
 }
 
@@ -834,7 +931,7 @@ func TestFrameStatistics_SeqNoWrapAround(t *testing.T) {
 // timestamp must leave the EWMA unchanged.
 func TestPacketJitter_SkipsOutOfOrder(t *testing.T) {
 	stats := NewFrameStatistics(128)
-	pd := vp9.PayloadDescriptor{SID: 2, TID: 1}
+	pd := vp9.PayloadDescriptor{SID: 0, TID: 1, P: 1}
 
 	baseTime := time.Now().UnixMicro()
 	const (
@@ -847,15 +944,18 @@ func TestPacketJitter_SkipsOutOfOrder(t *testing.T) {
 	var seqNo uint16
 	var rtpTS uint32 = 90000
 
-	// Feed 60 in-order frames so the EWMA converges.
-	for f := 0; f < 60; f++ {
-		for p := 0; p < ppf; p++ {
-			t_ := baseTime + int64(f)*frameTimeUS + int64(p)*pktTimeUS
-			stats.AcceptPacket(t_, seqNo, rtpTS, 1200, &pd)
-			seqNo++
+	feedFrames := func(start, end int) {
+		for f := start; f < end; f++ {
+			for p := 0; p < ppf; p++ {
+				t_ := baseTime + int64(f)*frameTimeUS + int64(p)*pktTimeUS
+				acceptFramePacket(stats, &pd, t_, seqNo, rtpTS, 1200, p, ppf)
+				seqNo++
+			}
+			rtpTS += tpf
 		}
-		rtpTS += tpf
 	}
+	// Feed 60 in-order frames so the EWMA converges.
+	feedFrames(0, 60)
 
 	var beforeSample VideoQualitySample
 	stats.TakeSample(&beforeSample)
@@ -863,18 +963,10 @@ func TestPacketJitter_SkipsOutOfOrder(t *testing.T) {
 	// Inject a NACK retransmission: same RTP timestamp as a frame from 2 seconds ago.
 	retransRTPTS := rtpTS - tpf*30 // 30 frames ago
 	retransArrival := baseTime + 61*frameTimeUS
-	stats.AcceptPacket(retransArrival, seqNo, retransRTPTS, 1200, &pd)
-	seqNo++
+	stats.AcceptPacket(retransArrival, seqNo-uint16(30*ppf), retransRTPTS, 1200, &pd, false)
 
 	// Feed two more in-order frames so TakeSample has fresh data.
-	for f := 60; f < 62; f++ {
-		for p := 0; p < ppf; p++ {
-			t_ := baseTime + int64(f)*frameTimeUS + int64(p)*pktTimeUS
-			stats.AcceptPacket(t_, seqNo, rtpTS, 1200, &pd)
-			seqNo++
-		}
-		rtpTS += tpf
-	}
+	feedFrames(60, 62)
 
 	var afterSample VideoQualitySample
 	stats.TakeSample(&afterSample)
@@ -904,7 +996,7 @@ func BenchmarkAcceptPacket(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				pkt := &testPackets[i%len(testPackets)]
-				stats.AcceptPacket(pkt.clientReadTime, pkt.seqNo, pkt.rtpTimestamp, pkt.nBytes, pd)
+				stats.AcceptPacket(pkt.clientReadTime, pkt.seqNo, pkt.rtpTimestamp, pkt.nBytes, pd, pd.E != 0)
 			}
 		})
 	}
@@ -922,7 +1014,7 @@ func BenchmarkAcceptPacket_WithLoss(b *testing.B) {
 			continue
 		}
 		pkt := &testPackets[i%len(testPackets)]
-		stats.AcceptPacket(pkt.clientReadTime, pkt.seqNo, pkt.rtpTimestamp, pkt.nBytes, pd)
+		stats.AcceptPacket(pkt.clientReadTime, pkt.seqNo, pkt.rtpTimestamp, pkt.nBytes, pd, pd.E != 0)
 	}
 }
 
@@ -930,4 +1022,640 @@ func ExampleVideoQualitySample_Mbps() {
 	sample := VideoQualitySample{SmoothBitrate: 3_500_000}
 	fmt.Println(sample.Mbps())
 	// Output: 3.50 Mbps
+}
+
+func TestFrameStatistics_FrameResolution(t *testing.T) {
+	stats := NewFrameStatistics(64)
+	baseTime := time.Now().UnixMicro()
+	const (
+		frameTimeUS = int64(400000)
+		tpf         = uint32(3600)
+	)
+
+	var seqNo uint16
+	var rtpTS uint32 = 1000
+
+	ss := vp9.PayloadDescriptor{SID: 0, TID: 0, SSPresent: 1, SSResolutionPresent: 1, SSNumLayers: 3}
+	ss.SSWidths = [vp9.MaxSSLayers]uint16{480, 960, 1920}
+	ss.SSHeights = [vp9.MaxSSLayers]uint16{270, 540, 1080}
+
+	feedFrame := func(f int, descs []vp9.PayloadDescriptor) {
+		for i := range descs {
+			descs[i].B, descs[i].E = 1, 1
+			stats.AcceptPacket(baseTime+int64(f)*frameTimeUS+int64(i)*50, seqNo, rtpTS, 100, &descs[i], i == len(descs)-1)
+			seqNo++
+		}
+		rtpTS += tpf
+	}
+
+	s0 := vp9.PayloadDescriptor{SID: 0, P: 1, B: 1, E: 1}
+	s1 := vp9.PayloadDescriptor{SID: 1}
+	s2 := vp9.PayloadDescriptor{SID: 2}
+
+	var sample VideoQualitySample
+
+	stats.TakeSample(&sample)
+	if sample.FrameWidth != 0 || sample.FrameHeight != 0 {
+		t.Fatalf("expected unknown resolution before first frame, got %dx%d", sample.FrameWidth, sample.FrameHeight)
+	}
+
+	feedFrame(0, []vp9.PayloadDescriptor{ss, s1, s2})
+	feedFrame(1, []vp9.PayloadDescriptor{s0, s1, s2})
+	stats.TakeSample(&sample)
+	if sample.FrameWidth != 1920 || sample.FrameHeight != 1080 || sample.FrameSID != 2 {
+		t.Fatalf("3-layer frame: got %dx%d sid=%d, want 1920x1080 sid=2", sample.FrameWidth, sample.FrameHeight, sample.FrameSID)
+	}
+
+	feedFrame(2, []vp9.PayloadDescriptor{s0, s1})
+	feedFrame(3, []vp9.PayloadDescriptor{s0, s1})
+	stats.TakeSample(&sample)
+	if sample.FrameWidth != 960 || sample.FrameHeight != 540 || sample.FrameSID != 1 {
+		t.Fatalf("2-layer frame: got %dx%d sid=%d, want 960x540 sid=1", sample.FrameWidth, sample.FrameHeight, sample.FrameSID)
+	}
+
+	feedFrame(4, []vp9.PayloadDescriptor{s0})
+	feedFrame(5, []vp9.PayloadDescriptor{s0})
+	stats.TakeSample(&sample)
+	if sample.FrameWidth != 480 || sample.FrameHeight != 270 || sample.FrameSID != 0 {
+		t.Fatalf("1-layer frame: got %dx%d sid=%d, want 480x270 sid=0", sample.FrameWidth, sample.FrameHeight, sample.FrameSID)
+	}
+
+	stats.AcceptPacket(baseTime+6*frameTimeUS, seqNo, rtpTS, 100, &s0, false)
+	seqNo += 2
+	stats.AcceptPacket(baseTime+6*frameTimeUS+100, seqNo, rtpTS, 100, &s2, false)
+	seqNo++
+	rtpTS += tpf
+	feedFrame(7, []vp9.PayloadDescriptor{s0})
+	stats.TakeSample(&sample)
+	if sample.FrameWidth != 480 || sample.FrameHeight != 270 {
+		t.Fatalf("incomplete frame changed resolution: got %dx%d, want 480x270", sample.FrameWidth, sample.FrameHeight)
+	}
+
+	ss720 := ss
+	ss720.SSWidths = [vp9.MaxSSLayers]uint16{320, 640, 1280}
+	ss720.SSHeights = [vp9.MaxSSLayers]uint16{180, 360, 720}
+	feedFrame(8, []vp9.PayloadDescriptor{ss720, s1, s2})
+	feedFrame(9, []vp9.PayloadDescriptor{s0, s1, s2})
+	stats.TakeSample(&sample)
+	if sample.FrameWidth != 1280 || sample.FrameHeight != 720 {
+		t.Fatalf("after SS change: got %dx%d, want 1280x720", sample.FrameWidth, sample.FrameHeight)
+	}
+}
+
+func TestFrameStatistics_IntervalStats(t *testing.T) {
+	stats := NewFrameStatistics(DefaultStatsBufferSize)
+	pd := vp9.PayloadDescriptor{SID: 0, P: 1, TID: maxLayerTemporalID}
+
+	baseTime := time.Now().UnixMicro()
+	const (
+		ppf         = 2
+		frameTimeUS = int64(40000)
+		tpf         = uint32(3600)
+		nBytes      = 1000
+	)
+
+	var seqNo uint16
+	var rtpTS uint32 = 1000
+	var sample VideoQualitySample
+
+	for f := 0; f < 25; f++ {
+		pd.P, pd.TID = 1, maxLayerTemporalID
+		if f == 0 {
+			pd.P, pd.TID = 0, 0
+		}
+		for p := 0; p < ppf; p++ {
+			acceptFramePacket(stats, &pd, baseTime+int64(f)*frameTimeUS+int64(p)*100, seqNo, rtpTS, nBytes, p, ppf)
+			seqNo++
+		}
+		rtpTS += tpf
+	}
+	stats.TakeSample(&sample)
+	if sample.IntervalBitrate != 0 || sample.IntervalFPS != 0 || sample.IntervalStartUS != 0 || sample.IntervalEndUS != 0 {
+		t.Fatalf("interval must not be published before 1 s elapsed, got br=%f fps=%f", sample.IntervalBitrate, sample.IntervalFPS)
+	}
+
+	pd.B, pd.E = 1, 0
+	stats.AcceptPacket(baseTime+25*frameTimeUS, seqNo, rtpTS, nBytes, &pd, false)
+	seqNo++
+	stats.TakeSample(&sample)
+	wantBR := float32(51 * nBytes * 8)
+	if math.Abs(float64(sample.IntervalBitrate-wantBR)) > 1 {
+		t.Fatalf("IntervalBitrate: got %f, want %f", sample.IntervalBitrate, wantBR)
+	}
+	if sample.IntervalFPS != 25 {
+		t.Fatalf("IntervalFPS: got %f, want 25", sample.IntervalFPS)
+	}
+	if sample.IntervalStartUS != baseTime || sample.IntervalEndUS != baseTime+1_000_000 {
+		t.Fatalf("interval times: got %d..%d, want %d..%d", sample.IntervalStartUS, sample.IntervalEndUS, baseTime, baseTime+1_000_000)
+	}
+	if sample.SmoothBitrate != 0 {
+		t.Fatalf("ring buffer stats must still be zero before initialization, got %f", sample.SmoothBitrate)
+	}
+}
+
+func TestFrameStatistics_SampleCountsWarmupBytes(t *testing.T) {
+	stats := NewFrameStatistics(8)
+	pd := vp9.PayloadDescriptor{}
+	var sample VideoQualitySample
+	var total int64
+	for i := 0; i < 9; i++ {
+		nBytes := 100 + i
+		total += int64(nBytes)
+		stats.AcceptPacket(1000+int64(i)*100, uint16(i), 9000, nBytes, &pd, false)
+		stats.TakeSample(&sample)
+		if sample.Sample.TotalBytes != total {
+			t.Fatalf("packet %d: TotalBytes = %d, want %d", i, sample.Sample.TotalBytes, total)
+		}
+		if sample.Sample.FirstPacketClientReadTime != 1000 || sample.Sample.LastPacketClientReadTime != 1000+int64(i)*100 {
+			t.Fatalf("packet %d: wrong sample times: %+v", i, sample.Sample)
+		}
+	}
+	stats.EndSample()
+	stats.AcceptPacket(2000, 9, 9000, 150, &pd, false)
+	stats.TakeSample(&sample)
+	if sample.Sample.TotalBytes != 150 || sample.Sample.FirstPacketClientReadTime != 2000 || sample.Sample.LastPacketClientReadTime != 2000 {
+		t.Fatalf("sample did not reset after warm-up: %+v", sample.Sample)
+	}
+}
+
+func TestFrameStatistics_PictureAssemblyAudit(t *testing.T) {
+	cases := []struct {
+		name     string
+		order    []int
+		complete int64
+		lost     int64
+	}{
+		{"ordered", []int{0, 1, 2, 3}, 300, 0},
+		{"first missing", []int{1, 2, 3}, 0, 300},
+		{"last missing", []int{0, 1, 2}, 0, 300},
+		{"reordered", []int{0, 2, 1, 3}, 300, 0},
+		{"duplicate", []int{0, 1, 1, 2, 3}, 300, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stats := NewFrameStatistics(32)
+			for f := 0; f < 300; f++ {
+				for arrival, packet := range tc.order {
+					pd := vp9.PayloadDescriptor{P: 1}
+					if f == 0 {
+						pd.P = 0
+					}
+					if packet == 0 {
+						pd.B = 1
+					}
+					if packet == 3 {
+						pd.E = 1
+					}
+					stats.AcceptPacket(1000+int64(f)*40000+int64(arrival)*50, uint16(f*4+packet), uint32(1000+f*3600), 100, &pd, packet == 3)
+				}
+			}
+			pd := vp9.PayloadDescriptor{P: 1, B: 1}
+			stats.AcceptPacket(1000+300*40000+200000, 1200, 1000+300*3600, 100, &pd, false)
+			if stats.framesComplete != tc.complete || stats.framesLost != tc.lost {
+				t.Fatalf("complete=%d lost=%d, want complete=%d lost=%d", stats.framesComplete, stats.framesLost, tc.complete, tc.lost)
+			}
+			if len(stats.frameComplete) > stats.bufferSize || len(stats.pending) > 32 {
+				t.Fatalf("unbounded tracking: finalized=%d pending=%d", len(stats.frameComplete), len(stats.pending))
+			}
+			var before, after VideoQualitySample
+			stats.TakeSample(&before)
+			stats.AcceptPacket(1000+301*40000+200000, 1, 1000, 100, &pd, false)
+			stats.TakeSample(&after)
+			if after.Sample.TotalBytes != before.Sample.TotalBytes+100 || after.Sample.LastPacketClientReadTime != 1000+301*40000+200000 {
+				t.Fatalf("late finalized packet was not counted: before=%+v after=%+v", before.Sample, after.Sample)
+			}
+			after.Sample = before.Sample
+			if before.String() != after.String() {
+				t.Fatalf("late finalized packet changed stats: before=%s after=%s", before.String(), after.String())
+			}
+		})
+	}
+}
+
+func TestFrameStatistics_BaseLossBreaksChain(t *testing.T) {
+	stats := NewFrameStatistics(64)
+	pd := vp9.PayloadDescriptor{B: 1, E: 1}
+	stats.AcceptPacket(1000, 0, 1000, 100, &pd, true)
+	pd = vp9.PayloadDescriptor{P: 1, B: 1}
+	stats.AcceptPacket(41000, 1, 4600, 100, &pd, false)
+	pd.B, pd.E = 0, 1
+	stats.AcceptPacket(41100, 3, 4600, 100, &pd, true)
+	pd = vp9.PayloadDescriptor{P: 1, TID: 2, B: 1, E: 1}
+	stats.AcceptPacket(81000, 4, 8200, 100, &pd, true)
+	stats.AcceptPacket(241100, 5, 11800, 100, &pd, true)
+	if stats.framesComplete != 1 || stats.framesLost != 3 {
+		t.Fatalf("base loss did not break dependent pictures: complete=%d lost=%d", stats.framesComplete, stats.framesLost)
+	}
+	pd.P, pd.TID = 0, 0
+	stats.AcceptPacket(281000, 6, 15400, 100, &pd, true)
+	pd.P = 1
+	stats.AcceptPacket(321000, 7, 19000, 100, &pd, true)
+	if stats.framesComplete != 3 || stats.framesLost != 3 {
+		t.Fatalf("key picture did not repair chain: complete=%d lost=%d", stats.framesComplete, stats.framesLost)
+	}
+}
+
+func TestFrameStatistics_KeyframeRequestDelay(t *testing.T) {
+	for _, startupRequest := range []bool{false, true} {
+		t.Run(fmt.Sprintf("startup_request=%t", startupRequest), func(t *testing.T) {
+			stats := NewFrameStatistics(32)
+			var requests []int64
+			stats.SetOnFrameLost(func(now int64) { requests = append(requests, now) })
+			pd := vp9.PayloadDescriptor{P: 1, B: 1, E: 1}
+			initialRequests := 0
+			if startupRequest {
+				stats.AcceptPacket(1000, 0, 1000, 100, &pd, true)
+				initialRequests = 1
+			}
+			pd.P = 0
+			stats.AcceptPacket(41000, 1, 4600, 100, &pd, true)
+			pd.P, pd.E = 1, 0
+			stats.AcceptPacket(81000, 2, 8200, 100, &pd, false)
+			pd.E = 1
+			stats.AcceptPacket(281000, 3, 11800, 100, &pd, true)
+			stats.AcceptPacket(3040999, 4, 15400, 100, &pd, true)
+			if len(requests) != initialRequests {
+				t.Fatalf("request before 3 s after decoding: %v", requests)
+			}
+			stats.AcceptPacket(3041000, 5, 19000, 100, &pd, true)
+			stats.AcceptPacket(3240999, 6, 22600, 100, &pd, true)
+			if len(requests) != initialRequests+1 || requests[initialRequests] != 3041000000 {
+				t.Fatalf("request was not delayed or throttled: %v", requests)
+			}
+			stats.AcceptPacket(3241000, 7, 26200, 100, &pd, true)
+			if len(requests) != initialRequests+2 || requests[initialRequests+1] != 3241000000 {
+				t.Fatalf("request did not repeat after 200 ms: %v", requests)
+			}
+			pd.P = 0
+			stats.AcceptPacket(3441000, 8, 29800, 100, &pd, true)
+			pd.P = 1
+			stats.AcceptPacket(7441000, 9, 33400, 100, &pd, true)
+			if len(requests) != initialRequests+2 {
+				t.Fatalf("request after key picture recovery: %v", requests)
+			}
+		})
+	}
+}
+
+func TestFrameStatistics_DecodableSpatialLayers(t *testing.T) {
+	stats := NewFrameStatistics(8)
+	pd := vp9.PayloadDescriptor{B: 1, E: 1, SSNumLayers: 3, SSResolutionPresent: 1,
+		SSWidths: [vp9.MaxSSLayers]uint16{480, 960, 1920}, SSHeights: [vp9.MaxSSLayers]uint16{270, 540, 1080}}
+	stats.AcceptPacket(500, 0, 500, 100, &pd, false)
+	pd.SID = 1
+	stats.AcceptPacket(600, 1, 500, 100, &pd, true)
+	pd.P, pd.SID = 1, 0
+	stats.AcceptPacket(1000, 2, 1000, 100, &pd, false)
+	pd.SID, pd.SSResolutionPresent = 1, 0
+	stats.AcceptPacket(1100, 3, 1000, 100, &pd, false)
+	pd.SID, pd.E = 2, 0
+	stats.AcceptPacket(1200, 4, 1000, 100, &pd, true)
+	pd.SID, pd.E = 0, 0
+	stats.AcceptPacket(201200, 5, 4600, 100, &pd, false)
+	var sample VideoQualitySample
+	stats.TakeSample(&sample)
+	if sample.FramesComplete != 2 || sample.FramesLost != 0 || sample.FrameSID != 1 || sample.FrameWidth != 960 || sample.FrameHeight != 540 {
+		t.Fatalf("partial picture did not use highest decodable SID: %+v", sample)
+	}
+}
+
+func TestFrameStatistics_SpatialReferenceContinuity(t *testing.T) {
+	stats := NewFrameStatistics(64)
+	var seq uint16
+	var tl0 uint8
+	feed := func(prediction string, missingSID int) {
+		arrival, timestamp := int64(tl0)*250_000+1000, uint32(tl0)*22_500+1000
+		for sid, kind := range prediction {
+			pd := vp9.PayloadDescriptor{L: 1, B: 1, SID: uint8(sid), TL0PicIdx: tl0,
+				SSResolutionPresent: 1, SSNumLayers: 3,
+				SSWidths: [vp9.MaxSSLayers]uint16{480, 960, 1920}, SSHeights: [vp9.MaxSSLayers]uint16{270, 540, 1080}}
+			if kind == 'P' {
+				pd.P = 1
+			}
+			stats.AcceptPacket(arrival, seq, timestamp, 100, &pd, false)
+			seq++
+			if sid == missingSID {
+				seq++
+			}
+			pd.B, pd.E = 0, 1
+			stats.AcceptPacket(arrival+100, seq, timestamp, 100, &pd, sid == len(prediction)-1)
+			seq++
+		}
+		tl0++
+	}
+	assertSID := func(want uint8) {
+		t.Helper()
+		if stats.lastFrameSID != want || !stats.frameComplete[uint32(tl0-1)*22_500+1000] {
+			t.Fatalf("SID=%d readiness=%v, want complete SID=%d", stats.lastFrameSID, stats.spatialReady, want)
+		}
+	}
+	feed("KKK", -1)
+	assertSID(2)
+	feed("PPP", 1)
+	feed("PPP", -1)
+	assertSID(0)
+	feed("K", -1)
+	feed("PPP", -1)
+	assertSID(0)
+	feed("PKK", -1)
+	assertSID(2)
+	complete := stats.framesComplete
+	feed("KKK", 1)
+	feed("PPP", -1)
+	if stats.framesComplete != complete || stats.framesLost != 2 {
+		t.Fatalf("incomplete key healed references: complete=%d lost=%d readiness=%v", stats.framesComplete, stats.framesLost, stats.spatialReady)
+	}
+	feed("K", -1)
+	assertSID(0)
+}
+
+func TestFrameStatistics_TL0ReferenceContinuity(t *testing.T) {
+	for _, tc := range []struct {
+		name                              string
+		tid, nextTL0, layerInfo, flexible uint8
+		wantComplete                      int64
+	}{
+		{"wrap", 0, 0, 1, 0, 2},
+		{"lost_base_picture", 0, 1, 1, 0, 1},
+		{"enhancement_after_lost_base", 2, 0, 1, 0, 1},
+		{"same_base_enhancement", 2, 255, 1, 0, 2},
+		{"no_layer_indices", 0, 1, 0, 0, 2},
+		{"flexible_mode", 0, 1, 1, 1, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stats := NewFrameStatistics(8)
+			pd := vp9.PayloadDescriptor{I: tc.flexible, B: 1, E: 1, L: tc.layerInfo, F: tc.flexible, TL0PicIdx: 255}
+			stats.AcceptPacket(1000, 0, 1000, 100, &pd, true)
+			pd.P, pd.TID, pd.TL0PicIdx = 1, tc.tid, tc.nextTL0
+			pd.PictureID, pd.NumRefs, pd.PDiff = 1, 1, [3]uint8{1}
+			stats.AcceptPacket(41000, 1, 4600, 100, &pd, true)
+			if stats.framesComplete != tc.wantComplete || stats.framesLost != 2-tc.wantComplete {
+				t.Fatalf("complete=%d lost=%d readiness=%v", stats.framesComplete, stats.framesLost, stats.spatialReady)
+			}
+			pd.P, pd.TID, pd.TL0PicIdx = 0, 0, tc.nextTL0+1
+			pd.PictureID, pd.NumRefs, pd.PDiff = 2, 0, [3]uint8{}
+			stats.AcceptPacket(81000, 2, 8200, 100, &pd, true)
+			if stats.framesComplete != tc.wantComplete+1 {
+				t.Fatal("complete base key did not recover reference continuity")
+			}
+		})
+	}
+}
+
+func TestFrameStatistics_MissingEnhancementBeginPreservesBaseReference(t *testing.T) {
+	for _, firstLayerInfo := range []uint8{0, 1} {
+		t.Run(fmt.Sprintf("first_layer_info=%d", firstLayerInfo), func(t *testing.T) {
+			stats := NewFrameStatistics(8)
+			pd := vp9.PayloadDescriptor{L: 1, B: 1, E: 1, TL0PicIdx: 7}
+			stats.AcceptPacket(1000, 0, 1000, 100, &pd, true)
+			pd.P, pd.B, pd.E, pd.L, pd.TID = 1, 0, 0, firstLayerInfo, 2*firstLayerInfo
+			stats.AcceptPacket(41000, 1, 4600, 100, &pd, false)
+			pd.L, pd.TID, pd.E = 1, 2, 1
+			stats.AcceptPacket(41100, 2, 4600, 100, &pd, true)
+			pd.B, pd.TID, pd.TL0PicIdx = 1, 0, 8
+			stats.AcceptPacket(241100, 3, 8200, 100, &pd, true)
+			if stats.framesComplete != 2 || stats.framesLost != 1 {
+				t.Fatalf("enhancement loss broke base reference: complete=%d lost=%d readiness=%v", stats.framesComplete, stats.framesLost, stats.spatialReady)
+			}
+		})
+	}
+}
+
+func TestFrameStatistics_ReorderedBeginPreservesLayerMetadata(t *testing.T) {
+	stats := NewFrameStatistics(8)
+	pd := vp9.PayloadDescriptor{L: 1, B: 1, E: 1, TL0PicIdx: 7}
+	stats.AcceptPacket(1000, 0, 1000, 100, &pd, true)
+	pd.P, pd.B, pd.TID = 1, 0, 2
+	stats.AcceptPacket(41000, 2, 4600, 100, &pd, true)
+	pd.L, pd.B, pd.E, pd.TID = 0, 1, 0, 0
+	stats.AcceptPacket(41100, 1, 4600, 100, &pd, false)
+	pd.L, pd.E, pd.TL0PicIdx = 1, 1, 8
+	stats.AcceptPacket(81000, 3, 8200, 100, &pd, true)
+	if stats.framesComplete != 3 || stats.framesLost != 0 {
+		t.Fatalf("reordered B overwrote layer metadata: complete=%d lost=%d", stats.framesComplete, stats.framesLost)
+	}
+}
+
+func TestFrameStatistics_PendingPictureLimit(t *testing.T) {
+	stats := NewFrameStatistics(8)
+	pd := vp9.PayloadDescriptor{P: 1, B: 1}
+	for i := 0; i < 100; i++ {
+		stats.AcceptPacket(1000+int64(i), uint16(i), uint32(i*3600), 100, &pd, false)
+		if len(stats.pending) > 32 || len(stats.frameComplete) > stats.bufferSize {
+			t.Fatalf("unbounded tracking: pending=%d finalized=%d", len(stats.pending), len(stats.frameComplete))
+		}
+	}
+	if stats.framesLost != 68 {
+		t.Fatalf("picture eviction: lost=%d, want 68", stats.framesLost)
+	}
+}
+
+func TestFrameStatistics_ReorderedPictureCompletesBeforeDeadline(t *testing.T) {
+	stats := NewFrameStatistics(8)
+	pd := vp9.PayloadDescriptor{B: 1}
+	stats.AcceptPacket(1000, 0, 1000, 100, &pd, false)
+	pd.B, pd.E = 0, 1
+	stats.AcceptPacket(1100, 2, 1000, 100, &pd, true)
+	pd.P = 1
+	pd.B, pd.E = 1, 1
+	stats.AcceptPacket(41000, 3, 4600, 100, &pd, true)
+	if stats.framesComplete != 0 || stats.framesLost != 0 {
+		t.Fatalf("newer picture bypassed pending base picture: complete=%d lost=%d", stats.framesComplete, stats.framesLost)
+	}
+	before := stats.frameJitterQ4
+	pd.B, pd.E = 0, 0
+	stats.AcceptPacket(42000, 1, 1000, 100, &pd, false)
+	if stats.framesComplete != 2 || stats.framesLost != 0 || stats.frameJitterQ4 != before {
+		t.Fatalf("reordered picture was not recovered: complete=%d lost=%d jitter_q4=%d", stats.framesComplete, stats.framesLost, stats.frameJitterQ4)
+	}
+}
+
+func TestFrameStatistics_CountsLateAndDuplicateBytes(t *testing.T) {
+	stats := NewFrameStatistics(2)
+	pd := vp9.PayloadDescriptor{B: 1, E: 1}
+	stats.AcceptPacket(1000, 0, 1000, 100, &pd, true)
+	pd.P, pd.E = 1, 0
+	stats.AcceptPacket(101000, 1, 10000, 200, &pd, false)
+	stats.AcceptPacket(201000, 1, 10000, 200, &pd, false)
+	pd.B, pd.E = 0, 1
+	stats.AcceptPacket(301000, 2, 10000, 300, &pd, true)
+	var before, after VideoQualitySample
+	stats.TakeSample(&before)
+	if before.Sample.TotalBytes != 800 || before.FramesComplete != 2 {
+		t.Fatalf("pending duplicate accounting: %+v", before)
+	}
+	stats.EndSample()
+	stats.AcceptPacket(501000, 0, 1000, 1000, &pd, true)
+	stats.AcceptPacket(1001000, 2, 10000, 1200, &pd, true)
+	stats.TakeSample(&after)
+	if after.Sample.TotalBytes != 2200 || after.Sample.FirstPacketClientReadTime != 501000 || after.Sample.LastPacketClientReadTime != 1001000 {
+		t.Fatalf("late packet sample accounting: %+v", after.Sample)
+	}
+	if after.IntervalBitrate != 24000 || after.IntervalFPS != 2 || after.IntervalStartUS != 1000 || after.IntervalEndUS != 1001000 {
+		t.Fatalf("late packet interval accounting: %+v", after)
+	}
+	before.SequenceNo++
+	before.Sample = after.Sample
+	before.IntervalBitrate, before.IntervalFPS = after.IntervalBitrate, after.IntervalFPS
+	before.IntervalStartUS, before.IntervalEndUS = after.IntervalStartUS, after.IntervalEndUS
+	if before.String() != after.String() {
+		t.Fatalf("late packet changed picture, jitter, or ring stats: before=%s after=%s", before.String(), after.String())
+	}
+	pd.SID = maxLayerSpatialID + 1
+	stats.AcceptPacket(2001000, 3, 10000, 500, &pd, true)
+	stats.TakeSample(&before)
+	if before.String() != after.String() {
+		t.Fatalf("invalid packet changed ingress stats: before=%s after=%s", after.String(), before.String())
+	}
+}
+
+func TestFrameStatistics_IntervalTimesSurviveSamplePublishing(t *testing.T) {
+	stats := NewFrameStatistics(8)
+	pd := vp9.PayloadDescriptor{B: 1, E: 1}
+	stats.AcceptPacket(1000, 0, 1000, 100, &pd, true)
+	stats.EndSample()
+	pd.P = 1
+	stats.AcceptPacket(1001000, 1, 91000, 200, &pd, true)
+	var sample VideoQualitySample
+	stats.TakeSample(&sample)
+	if sample.IntervalBitrate != 2400 || sample.IntervalFPS != 2 || sample.IntervalStartUS != 1000 || sample.IntervalEndUS != 1001000 {
+		t.Fatalf("closing complete picture was not included: %+v", sample)
+	}
+	stats.EndSample()
+	stats.AcceptPacket(1501000, 2, 136000, 300, &pd, true)
+	stats.TakeSample(&sample)
+	if sample.IntervalBitrate != 2400 || sample.IntervalFPS != 2 || sample.IntervalStartUS != 1000 || sample.IntervalEndUS != 1001000 {
+		t.Fatalf("publishing sample changed completed interval: %+v", sample)
+	}
+	stats.EndSample()
+	stats.AcceptPacket(2201000, 3, 199000, 400, &pd, true)
+	stats.TakeSample(&sample)
+	if math.Abs(float64(sample.IntervalBitrate)-5600/1.2) > 0.01 || math.Abs(float64(sample.IntervalFPS)-2/1.2) > 0.0001 || sample.IntervalStartUS != 1001000 || sample.IntervalEndUS != 2201000 {
+		t.Fatalf("next interval did not preserve precise bounds: %+v", sample)
+	}
+	if sample.Sample.TotalBytes != 400 || sample.Sample.FirstPacketClientReadTime != 2201000 || sample.Sample.LastPacketClientReadTime != 2201000 {
+		t.Fatalf("independent sample window: %+v", sample.Sample)
+	}
+}
+
+func TestFrameStatistics_JoiningMidGOPWaitsForKeyPicture(t *testing.T) {
+	stats := NewFrameStatistics(2)
+	var requests []int64
+	stats.SetOnFrameLost(func(now int64) { requests = append(requests, now) })
+	pd := vp9.PayloadDescriptor{P: 1, B: 1, SSNumLayers: 1, SSResolutionPresent: 1,
+		SSWidths: [vp9.MaxSSLayers]uint16{480}, SSHeights: [vp9.MaxSSLayers]uint16{270}}
+	stats.AcceptPacket(1000, 0, 1000, 100, &pd, false)
+	if len(requests) != 0 || stats.hasAssembledNonKey {
+		t.Fatalf("first incomplete packet triggered startup request: %v", requests)
+	}
+	pd.B, pd.E = 0, 1
+	stats.AcceptPacket(1100, 1, 1000, 100, &pd, true)
+	if len(requests) != 1 || requests[0] != 1100000 {
+		t.Fatalf("first assembled non-key picture did not request a key picture immediately: %v", requests)
+	}
+	pd.B = 1
+	stats.AcceptPacket(201099, 2, 19000, 100, &pd, true)
+	if len(requests) != 1 {
+		t.Fatalf("startup request repeated before 200 ms: %v", requests)
+	}
+	stats.AcceptPacket(201100, 3, 22600, 100, &pd, true)
+	if len(requests) != 2 || requests[1] != 201100000 {
+		t.Fatalf("startup request did not repeat after 200 ms: %v", requests)
+	}
+	var sample VideoQualitySample
+	stats.TakeSample(&sample)
+	if sample.FramesComplete != 0 || sample.FramesLost != 3 || sample.DecoderBufferFPS != 0 || sample.DecoderSmoothFPS != 0 || sample.IntervalFPS != 0 || sample.FrameWidth != 0 || sample.FrameHeight != 0 {
+		t.Fatalf("dependent pictures decoded before a key picture: sample=%+v requests=%v", sample, requests)
+	}
+	pd.P, pd.E = 0, 0
+	stats.AcceptPacket(241100, 4, 26200, 100, &pd, false)
+	pd.B, pd.E = 0, 1
+	stats.AcceptPacket(241200, 5, 26200, 100, &pd, true)
+	pd.P, pd.B = 1, 1
+	stats.AcceptPacket(501100, 6, 49600, 100, &pd, true)
+	stats.TakeSample(&sample)
+	if sample.FramesComplete != 2 || sample.FramesLost != 3 || sample.FrameWidth != 480 || sample.FrameHeight != 270 || len(requests) != 2 {
+		t.Fatalf("complete key picture did not start decoding: sample=%+v requests=%v", sample, requests)
+	}
+}
+
+func TestFrameStatistics_StartupKeyframeRequestTimeout(t *testing.T) {
+	stats := NewFrameStatistics(32)
+	var requests []int64
+	stats.SetOnFrameLost(func(now int64) { requests = append(requests, now) })
+	pd := vp9.PayloadDescriptor{P: 1, B: 1}
+	for i := 0; i < 33; i++ {
+		stats.AcceptPacket(1000+int64(i)*1000, uint16(i), uint32(1000+i*3600), 100, &pd, false)
+	}
+	if len(requests) != 0 || stats.hasAssembledNonKey || stats.framesLost != 1 {
+		t.Fatalf("finalized incomplete picture triggered startup request: requests=%v lost=%d", requests, stats.framesLost)
+	}
+	pd.B = 0
+	stats.AcceptPacket(200999, 33, 116200, 100, &pd, false)
+	if len(requests) != 0 {
+		t.Fatalf("startup timeout requested before 200 ms: %v", requests)
+	}
+	stats.AcceptPacket(201000, 34, 116200, 100, &pd, false)
+	stats.AcceptPacket(400999, 35, 116200, 100, &pd, false)
+	if len(requests) != 1 || requests[0] != 201000000 {
+		t.Fatalf("startup timeout was not delayed or throttled: %v", requests)
+	}
+	stats.AcceptPacket(401000, 36, 116200, 100, &pd, false)
+	if len(requests) != 2 || requests[1] != 401000000 {
+		t.Fatalf("startup timeout did not repeat after 200 ms: %v", requests)
+	}
+}
+
+func TestFrameStatistics_StartupKeyframeRequestAtZero(t *testing.T) {
+	stats := NewFrameStatistics(2)
+	var requests []int64
+	stats.SetOnFrameLost(func(now int64) { requests = append(requests, now) })
+	pd := vp9.PayloadDescriptor{P: 1, B: 1, E: 1}
+	stats.AcceptPacket(0, 0, 1000, 100, &pd, true)
+	stats.AcceptPacket(199999, 1, 19000, 100, &pd, true)
+	if len(requests) != 1 || requests[0] != 0 {
+		t.Fatalf("startup request at zero was not throttled: %v", requests)
+	}
+	stats.AcceptPacket(200000, 2, 22600, 100, &pd, true)
+	if len(requests) != 2 || requests[1] != 200000000 {
+		t.Fatalf("startup request at zero did not repeat after 200 ms: %v", requests)
+	}
+}
+
+func TestFrameStatistics_StartupKeyframeRequestBypassesPendingPicture(t *testing.T) {
+	for _, tc := range []struct {
+		marker bool
+		key    bool
+	}{{false, false}, {true, false}, {false, true}, {true, true}} {
+		t.Run(fmt.Sprintf("marker=%t/key=%t", tc.marker, tc.key), func(t *testing.T) {
+			stats := NewFrameStatistics(8)
+			var requests []int64
+			stats.SetOnFrameLost(func(now int64) { requests = append(requests, now) })
+			pd := vp9.PayloadDescriptor{P: 1, E: 1}
+			stats.AcceptPacket(1000, 0, 1000, 100, &pd, true)
+			pd.B = 1
+			if tc.key {
+				pd.P = 0
+			}
+			stats.AcceptPacket(41000, 1, 4600, 100, &pd, tc.marker)
+			wantRequest := int64(41000000)
+			if !tc.marker {
+				if len(requests) != 0 {
+					t.Fatalf("markerless picture assembled without a newer picture: %v", requests)
+				}
+				pd.P, pd.E = 1, 0
+				stats.AcceptPacket(42000, 2, 8200, 100, &pd, false)
+				wantRequest = 42000000
+			}
+			if tc.key && len(requests) != 0 {
+				t.Fatalf("assembled key picture triggered an immediate startup request: %v", requests)
+			}
+			if !tc.key && (len(requests) != 1 || requests[0] != wantRequest) {
+				t.Fatalf("pending incomplete picture delayed startup request: %v", requests)
+			}
+			if stats.framesComplete != 0 || stats.framesLost != 0 || stats.pendingOrder[0] != 1000 {
+				t.Fatalf("startup request changed picture finalization: complete=%d lost=%d pending=%v", stats.framesComplete, stats.framesLost, stats.pendingOrder)
+			}
+		})
+	}
 }

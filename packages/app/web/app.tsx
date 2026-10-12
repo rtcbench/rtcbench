@@ -141,6 +141,9 @@ export function RTCBench({
   const terminalTheme = useTerminalTheme();
   const [terminalOpened, setTerminalOpened] = useState(false);
   const refresh = useRef(new Map<string, () => void>());
+  const [disconnected, setDisconnected] = useState<ReadonlySet<string>>(
+    new Set(),
+  );
   const [tabs, setTabs] = useState(() =>
     visitTab(restoreTabs(readSaved(storageKey), welcome), route),
   );
@@ -244,7 +247,7 @@ export function RTCBench({
               ...tab,
               label: tabTitle(tab),
               icon: <Icon aria-hidden="true" className="labui:size-4" />,
-              actions: tab.id === "terminal" && (
+              actions: tab.id === "terminal" && disconnected.has(tab.key) && (
                 <Button
                   variant="ghost"
                   size="icon-xs"
@@ -347,6 +350,12 @@ export function RTCBench({
             return copy.key;
           }}
           onClose={(key, neighbor) => {
+            setDisconnected((previous) => {
+              if (!previous.has(key)) return previous;
+              const next = new Set(previous);
+              next.delete(key);
+              return next;
+            });
             const next: WorkspaceTab[] = visibleTabs.filter(
               (tab) => tab.key !== key,
             );
@@ -384,9 +393,17 @@ export function RTCBench({
                 navigate={(path) => go(path, tab.key)}
                 tab={{
                   selected: active?.key === tab.key,
-                  refresh: (handler) => {
-                    if (handler) refresh.current.set(tab.key, handler);
-                    else refresh.current.delete(tab.key);
+                  refresh: (handler, needed = false) => {
+                    if (handler) {
+                      refresh.current.set(tab.key, handler);
+                      setDisconnected((previous) => {
+                        if (previous.has(tab.key) === needed) return previous;
+                        const next = new Set(previous);
+                        if (needed) next.add(tab.key);
+                        else next.delete(tab.key);
+                        return next;
+                      });
+                    } else refresh.current.delete(tab.key);
                   },
                   open: (path) => {
                     open(path, tab.key);

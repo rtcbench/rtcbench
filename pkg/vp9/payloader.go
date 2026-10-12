@@ -16,43 +16,43 @@ type SVCFrameInfo struct {
 }
 
 // SVCPayloader creates VP9 RTP payloads with SVC layer indices (L=1).
-// It uses non-flexible mode (F=0) to match Chrome's behavior.
+// It uses flexible mode (F=1) with the configured dyadic temporal references.
 type SVCPayloader struct {
-	Config      SVCLayerConfig
-	pictureID   uint16
-	tl0PicIdx   uint8
-	initialized bool
+	Config          SVCLayerConfig
+	pictureID       uint16
+	ssSpatialLayers int
 }
 
 // PayloadSVC fragments a VP9 frame into RTP payload chunks with SVC layer
 // indices in every packet's VP9 payload descriptor.
 //
-// Header format per packet (non-flexible, L=1):
+// Header format per packet (flexible, L=1):
 //
-//	Byte 0:   [I=1 | P | L=1 | F=0 | B | E | V | Z]
+//	Byte 0:   [I=1 | P | L=1 | F=1 | B | E | V | Z]
 //	Byte 1-2: [M=1 | PictureID (15-bit)]
 //	Byte 3:   [TID(3) | U(1) | SID(3) | D(1)]
-//	Byte 4:   [TL0PICIDX]
-//	Byte 5+:  [SS data if V=1] [VP9 frame data]
+//	Byte 4:   [P_DIFF << 1 if P=1]
+//	Then:     [SS data if V=1] [VP9 frame data]
 //
 // Call AdvancePicture() after all spatial layers of an access unit are payloaded.
 func (p *SVCPayloader) PayloadSVC(mtu uint16, data []byte, info SVCFrameInfo) [][]byte {
-	if !p.initialized {
-		p.pictureID = 0
-		p.initialized = true
-	}
-
 	if len(data) == 0 {
 		return nil
 	}
 
-	// Include Scalability Structure on keyframe base layer, first packet only
-	includeSSOnFirst := info.IsKeyframe && info.SID == 0
+	// Include Scalability Structure on keyframes and base-layer count changes.
+	includeSSOnFirst := info.SID == 0 && (info.IsKeyframe || info.TID == 0 && p.ssSpatialLayers != p.Config.NumSpatialLayers)
+	if includeSSOnFirst {
+		p.ssSpatialLayers = p.Config.NumSpatialLayers
+	}
 
 	ssData := p.buildSS()
 
-	// Base header: 1 (flags) + 2 (PictureID) + 1 (layer) + 1 (TL0PICIDX) = 5
-	const baseHeaderSize = 5
+	// Base header: 1 (flags) + 2 (PictureID) + 1 (layer), then optional P_DIFF.
+	baseHeaderSize := 4
+	if !info.IsKeyframe {
+		baseHeaderSize++
+	}
 	firstHeaderSize := baseHeaderSize
 	if includeSSOnFirst {
 		firstHeaderSize += len(ssData)
@@ -80,7 +80,7 @@ func (p *SVCPayloader) PayloadSVC(mtu uint16, data []byte, info SVCFrameInfo) []
 		out := make([]byte, headerSize+fragSize)
 
 		// Byte 0: I=1, L=1 (always); P, B, E, V conditional
-		out[0] = 0x80 | 0x20 // I=1, L=1
+		out[0] = 0x80 | 0x20 | 0x10 // I=1, L=1, F=1
 		if !info.IsKeyframe {
 			out[0] |= 0x40 // P=1 (inter-picture predicted)
 		}
@@ -108,10 +108,11 @@ func (p *SVCPayloader) PayloadSVC(mtu uint16, data []byte, info SVCFrameInfo) []
 		}
 		out[3] = (info.TID << 5) | (uBit << 4) | (info.SID << 1) | dBit
 
-		// Byte 4: TL0PICIDX
-		out[4] = p.tl0PicIdx
-
-		off := 5
+		off := 4
+		if !info.IsKeyframe {
+			out[off] = byte(1 << max(1, p.Config.NumTemporalLayers-int(info.TID)))
+			off++
+		}
 
 		// Scalability Structure (V=1)
 		if isFirst && includeSSOnFirst {
@@ -130,21 +131,15 @@ func (p *SVCPayloader) PayloadSVC(mtu uint16, data []byte, info SVCFrameInfo) []
 	return payloads
 }
 
-// AdvancePicture increments the picture ID and (if TID==0) TL0PICIDX.
 // Call once per access unit (after all spatial layers are payloaded).
 func (p *SVCPayloader) AdvancePicture(tid uint8) {
 	p.pictureID++
 	if p.pictureID >= 0x8000 {
 		p.pictureID = 0
 	}
-	if tid == 0 {
-		p.tl0PicIdx++
-	}
 }
 
 // buildSS creates the Scalability Structure bytes for keyframes.
-//
-//	[N_S(3)|Y(1)|G(0)|reserved(3)] [Width(2)+Height(2)] * (N_S+1)
 func (p *SVCPayloader) buildSS() []byte {
 	ns := p.Config.NumSpatialLayers
 	if ns <= 0 {
@@ -154,7 +149,6 @@ func (p *SVCPayloader) buildSS() []byte {
 	ssLen := 1 + ns*4 // header + 4 bytes per layer (Y=1)
 	ss := make([]byte, ssLen)
 
-	// N_S = numSpatialLayers - 1, Y=1, G=0
 	ss[0] = byte((ns-1)<<5) | 0x10
 
 	off := 1

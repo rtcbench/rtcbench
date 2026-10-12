@@ -65,6 +65,21 @@ func TestProvisioningRoutesUseExactPeersAndOwnedRules(t *testing.T) {
 	}
 }
 
+func TestLiveKitUsesSendSideBandwidthEstimation(t *testing.T) {
+	e := benchmark.Environment{ID: "bwe-001", SFU: []string{"192.0.2.10"}}
+	r := &recordingRemote{}
+	if err := start(t.Context(), r, e); err != nil {
+		t.Fatal(err)
+	}
+	config := r.files[e.Host()+e.Directory()+"/livekit.yml"]
+	if !strings.Contains(config, "use_send_side_bwe: true") {
+		t.Fatal("send-side bandwidth estimation is disabled")
+	}
+	if strings.Contains(config, "min_channel_capacity") {
+		t.Fatal("bandwidth estimation overridden by a fixed capacity")
+	}
+}
+
 func TestLiveKitAllowsGracefulShutdown(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("remote shutdown uses Linux procfs")

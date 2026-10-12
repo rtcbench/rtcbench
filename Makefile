@@ -4,6 +4,17 @@
 	_e2e-run remote-ci remote-run remote-seed remote-status remote-clean remote-estimate \
 	ci e2e-coverage
 
+.DEFAULT_GOAL := all
+
+PION_WEBRTC := third_party/pion-webrtc/src/.patched
+LIVEKIT_SDK := third_party/livekit-sdk-svc/src/.patched
+
+$(PION_WEBRTC): internal/patchmodule/main.go third_party/pion-webrtc/rtx-rtcp.patch
+	go run internal/patchmodule/main.go github.com/pion/webrtc/v4@v4.2.6 h1:e9H/du7PbYA2qMJkqKp9Ou2z5Igb/6qbKSeEeUCVv0M= third_party/pion-webrtc/rtx-rtcp.patch
+
+$(LIVEKIT_SDK): internal/patchmodule/main.go third_party/livekit-sdk-svc/dependency-descriptor.patch
+	go run internal/patchmodule/main.go github.com/ioqr/livekit-sdk-svc/v2@v2.16.2-0.20260415030250-d9cadcc76d4a h1:ftejtRCzG+yPyNat38zznJm5+wBCxluTBu66p3kzfEI= third_party/livekit-sdk-svc/dependency-descriptor.patch
+
 VERSION := $(shell git describe --tags --always --dirty)
 LDFLAGS := -ldflags "-X main.version=$(VERSION)"
 GOOS := $(shell go env GOOS)
@@ -34,23 +45,23 @@ INSTALL_PACKAGES := echo Missing bun or node
 RUN_APP := echo Skipping
 endif
 
-all: web
+all: web $(PION_WEBRTC) $(LIVEKIT_SDK)
 	go build -v -trimpath $(LDFLAGS) ./cmd/rtcbench
 
-install: web
+install: web $(PION_WEBRTC) $(LIVEKIT_SDK)
 	go install -v -trimpath $(LDFLAGS) ./cmd/rtcbench
 
-dev:
+dev: $(PION_WEBRTC) $(LIVEKIT_SDK)
 	cd packages && bun install --frozen-lockfile
 	go build -tags cli -gcflags="all=-N -l" $(LDFLAGS) -o bin/rtcbench-dev$(EXE) ./cmd/rtcbench
 	cd packages/app && bun run dev $(DEV_ARGS)
 
-cli:
+cli: $(PION_WEBRTC) $(LIVEKIT_SDK)
 	go build -v -trimpath -tags cli $(LDFLAGS) ./cmd/rtcbench
 
 # Same binary as all, opening the app in its own window when started without arguments
 # macOS needs the Xcode command line tools, Linux needs libgtk-3-dev and libwebkit2gtk-4.1-dev
-desktop: web
+desktop: web $(PION_WEBRTC) $(LIVEKIT_SDK)
 ifeq ($(GOOS),windows)
 	go run ./internal/appicon/winicon cmd/rtcbench
 endif
@@ -67,7 +78,7 @@ site:
 RELEASE_DIR := dist/release
 GOARCH := $(shell go env GOARCH)
 
-release: web
+release: web $(PION_WEBRTC) $(LIVEKIT_SDK)
 	mkdir -p $(RELEASE_DIR)/desktop $(RELEASE_DIR)/headless
 ifeq ($(GOOS),linux)
 	$(DESKTOP_ENV) go build -trimpath -tags $(DESKTOP_TAGS) $(LDFLAGS) -o $(RELEASE_DIR)/desktop/rtcbench ./cmd/rtcbench
@@ -91,7 +102,7 @@ else
 	CGO_ENABLED=0 GOARCH=arm64 go build -trimpath $(LDFLAGS) -o $(RELEASE_DIR)/rtcbench-headless-windows-arm64.exe ./cmd/rtcbench
 endif
 
-test:
+test: $(PION_WEBRTC) $(LIVEKIT_SDK)
 	go vet ./...
 	go test -v ./...
 

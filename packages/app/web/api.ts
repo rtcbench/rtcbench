@@ -212,11 +212,17 @@ export function usePoll<T>(
     }
   }, [path, request]);
   useEffect(() => {
-    load();
-    const timer = interval ? setInterval(load, interval) : undefined;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      await load();
+      if (active && interval) timer = setTimeout(poll, interval);
+    };
+    poll();
     return () => {
+      active = false;
       ++pending.current;
-      clearInterval(timer);
+      clearTimeout(timer);
     };
   }, [load, interval, refreshOnSelect && selected]);
   const current =

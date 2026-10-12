@@ -13,3 +13,5 @@ cluster.yml
 hints.json
 bin
 ivf
+third_party/pion-webrtc/src
+third_party/livekit-sdk-svc/src

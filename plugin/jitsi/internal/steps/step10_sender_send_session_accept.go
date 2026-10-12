@@ -9,7 +9,6 @@ import (
 )
 
 // extractPrimaryVideoSSRCAndMSID extracts a single (primary) SSRC and its MSID from the SDP.
-// This is the "no RTX" version: it does NOT look for ssrc-group:FID.
 //
 // It tries to find a video SSRC by locating the first "a=ssrc:<id> msid:<...>" line.
 // Example:
@@ -65,7 +64,15 @@ func Step10_Sender_SendSessionAccept(state *model.ConnectionState) error {
 		},
 	}
 
-	iq, err := buildSessionAcceptIQ(state, "both", videoSources)
+	// JVB drops RTX, which carries retransmissions and padding, unless the source and its FID
+	// pairing are signalled, as Jitsi Meet does.
+	var groups []SSRCGroup
+	if m := regexp.MustCompile(`(?m)^a=ssrc-group:FID (\d+) (\d+)\s*$`).FindStringSubmatch(state.LocalSDP); m != nil && m[1] == primarySSRC {
+		videoSources = append(videoSources, RTPSource{SourceName: sourceName, SSRC: m[2], VideoType: "camera", Parameters: []SSMAParameter{{Name: "msid", Value: msid}}})
+		groups = append(groups, SSRCGroup{Semantics: "FID", Sources: []SSRCGroupSource{{SSRC: m[1]}, {SSRC: m[2]}}})
+	}
+
+	iq, err := buildSessionAcceptIQ(state, "both", videoSources, groups...)
 	if err != nil {
 		return err
 	}
@@ -75,11 +82,11 @@ func Step10_Sender_SendSessionAccept(state *model.ConnectionState) error {
 		return fmt.Errorf("marshal session-accept (sender): %w", err)
 	}
 
-	state.Log.Debugf("=== BEGIN session-accept (sender, no-rtx) ===\n%s\n=== END session-accept (sender, no-rtx) ===", requestBody)
+	state.Log.Debugf("=== BEGIN session-accept (sender) ===\n%s\n=== END session-accept (sender) ===", requestBody)
 
 	respXML, err := state.BOSHSender.Send(state.BoshURL, requestBody)
 	if err != nil {
-		return fmt.Errorf("session-accept (sender, no-rtx) failed: %w", err)
+		return fmt.Errorf("session-accept (sender) failed: %w", err)
 	}
 
 	if strings.Contains(respXML, "type='error'") || strings.Contains(respXML, `type="error"`) {

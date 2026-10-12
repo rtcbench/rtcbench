@@ -1,0 +1,174 @@
+--- a/pkg/sfu/bwe/sendsidebwe/packet_info.go
++++ b/pkg/sfu/bwe/sendsidebwe/packet_info.go
+@@ -19,6 +19,11 @@
+ 	"go.uber.org/zap/zapcore"
+ )
+ 
++const (
++	packetFeedbackMissing uint8 = iota + 1
++	packetFeedbackReceived
++)
++
+ type packetInfo struct {
+ 	sequenceNumber uint64
+ 	sendTime       int64
+@@ -27,6 +32,7 @@
+ 	size           uint16
+ 	isRTX          bool
+ 	isProbe        bool
++	feedbackState  uint8
+ }
+ 
+ func (pi *packetInfo) MarshalLogObject(e zapcore.ObjectEncoder) error {
+--- a/pkg/sfu/bwe/sendsidebwe/packet_tracker.go
++++ b/pkg/sfu/bwe/sendsidebwe/packet_tracker.go
+@@ -107,15 +107,18 @@
+ 	defer p.lock.Unlock()
+ 
+ 	pi := p.getPacketInfoExisting(sn)
+-	if pi == nil {
++	if pi == nil || pi.feedbackState == packetFeedbackReceived || (pi.feedbackState == packetFeedbackMissing && recvTime == 0) {
+ 		return
+ 	}
+ 
+ 	if recvTime == 0 {
++		pi.feedbackState = packetFeedbackMissing
+ 		// maybe lost OR already received but reported lost in a later report
+ 		piRecv = *pi
+ 		return
+ 	}
++
++	pi.feedbackState = packetFeedbackReceived
+ 
+ 	if p.baseRecvTime == 0 {
+ 		p.baseRecvTime = recvTime
+--- a/pkg/sfu/bwe/sendsidebwe/dedup_test.go
++++ b/pkg/sfu/bwe/sendsidebwe/dedup_test.go
+@@ -0,0 +1,127 @@
++package sendsidebwe
++
++import (
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/livekit/livekit-server/pkg/sfu/ccutils"
++	"github.com/livekit/protocol/logger"
++	"github.com/livekit/protocol/utils/mono"
++	"github.com/pion/rtcp"
++)
++
++func TestDedupFirstACKAndArrivalHistory(t *testing.T) {
++	p := newPacketTracker(packetTrackerParams{Logger: logger.GetLogger()})
++	p.sequenceNumber = 65534
++	for i := 0; i < 4; i++ {
++		p.RecordPacketSendAndGetSequenceNumber(int64(1000+i*100), 1200, false, ccutils.ProbeClusterIdInvalid, false)
++	}
++	first, _, _ := p.RecordPacketIndicationFromRemote(65534, 10000)
++	if first.recvTime != 0 || first.feedbackState != packetFeedbackReceived {
++		t.Fatalf("first ACK must retain zero-relative receive time with received state: %+v", first)
++	}
++	if got, _, _ := p.RecordPacketIndicationFromRemote(65534, 10250); got != (packetInfo{}) {
++		t.Fatalf("repeated first ACK was not suppressed: %+v", got)
++	}
++	if got, _, _ := p.RecordPacketIndicationFromRemote(65534, 0); got != (packetInfo{}) {
++		t.Fatal("missing after ACK was not ignored")
++	}
++	_, sd, rd := p.RecordPacketIndicationFromRemote(65535, 10100)
++	if sd != 100 || rd != 100 {
++		t.Fatalf("duplicate ACK changed arrival history: %d %d", sd, rd)
++	}
++	if got, _, _ := p.RecordPacketIndicationFromRemote(65534, 9750); got != (packetInfo{}) {
++		t.Fatal("quantized duplicate ACK was accepted")
++	}
++	pi, sd, rd := p.RecordPacketIndicationFromRemote(0, 10200)
++	if pi.sequenceNumber != 65536 || sd != 100 || rd != 100 {
++		t.Fatalf("16-bit wrap or preserved delta failed: %+v %d %d", pi, sd, rd)
++	}
++}
++
++func TestDedupMissingToACKAndRingReuse(t *testing.T) {
++	p := newPacketTracker(packetTrackerParams{Logger: logger.GetLogger()})
++	p.sequenceNumber = 100
++	p.RecordPacketSendAndGetSequenceNumber(1000, 1200, false, ccutils.ProbeClusterIdInvalid, false)
++	p.RecordPacketSendAndGetSequenceNumber(1100, 1200, false, ccutils.ProbeClusterIdInvalid, false)
++	p.RecordPacketIndicationFromRemote(100, 10000)
++	lost, _, _ := p.RecordPacketIndicationFromRemote(101, 0)
++	if lost.sendTime != 100 || lost.feedbackState != packetFeedbackMissing {
++		t.Fatalf("first missing indication lost: %+v", lost)
++	}
++	if pi, _, _ := p.RecordPacketIndicationFromRemote(101, 0); pi != (packetInfo{}) {
++		t.Fatal("repeated missing indication accepted")
++	}
++	ack, sd, rd := p.RecordPacketIndicationFromRemote(101, 10100)
++	if ack.sequenceNumber != 101 || sd != 100 || rd != 100 || ack.feedbackState != packetFeedbackReceived {
++		t.Fatalf("loss correction failed: %+v %d %d", ack, sd, rd)
++	}
++	if pi, _, _ := p.RecordPacketIndicationFromRemote(101, 10100); pi != (packetInfo{}) {
++		t.Fatal("repeated correction accepted")
++	}
++	for _, seq := range []uint64{101 + 2048, 101 + 65536} {
++		p.sequenceNumber = seq
++		sn := p.RecordPacketSendAndGetSequenceNumber(int64(seq+2000), 1200, false, ccutils.ProbeClusterIdInvalid, false)
++		if got := p.getPacketInfoExisting(sn); got.feedbackState != 0 {
++			t.Fatal("ring overwrite did not reset feedback state")
++		}
++		pi, _, _ := p.RecordPacketIndicationFromRemote(sn, int64(seq+20000))
++		if pi.sequenceNumber != seq || pi.feedbackState != packetFeedbackReceived {
++			t.Fatalf("ring/full-wrap reuse rejected: %+v", pi)
++		}
++	}
++}
++
++func TestDedupOverlappingReportConsumesEveryDelta(t *testing.T) {
++	c := newCongestionDetector(congestionDetectorParams{Config: defaultCongestionDetectorConfig, Logger: logger.GetLogger()})
++	c.packetTracker.sequenceNumber = 100
++	at := mono.UnixMicro() - time.Second.Microseconds()
++	for i := 0; i < 3; i++ {
++		c.RecordPacketSendAndGetSequenceNumber(at+int64(i*100), 1200, false, ccutils.ProbeClusterIdInvalid, false)
++	}
++	report := func(count uint16, deltas ...int64) *rtcp.TransportLayerCC {
++		x := &rtcp.TransportLayerCC{BaseSequenceNumber: 100, PacketStatusCount: count, ReferenceTime: 1, PacketChunks: []rtcp.PacketStatusChunk{&rtcp.RunLengthChunk{PacketStatusSymbol: rtcp.TypeTCCPacketReceivedSmallDelta, RunLength: count}}}
++		for _, d := range deltas {
++			x.RecvDeltas = append(x.RecvDeltas, &rtcp.RecvDelta{Type: rtcp.TypeTCCPacketReceivedSmallDelta, Delta: d})
++		}
++		return x
++	}
++	c.HandleTWCCFeedback(report(1, 250))
++	second := report(3, 250, 500, 250)
++	second.FbPktCount = 1
++	c.HandleTWCCFeedback(second)
++	a := c.packetTracker.getPacketInfoExisting(101)
++	b := c.packetTracker.getPacketInfoExisting(102)
++	if a.recvTime != 500 || b.recvTime != 750 {
++		t.Fatalf("overlap skip failed to consume incoming delta: %d %d", a.recvTime, b.recvTime)
++	}
++	if len(c.packetGroups) != 1 || c.packetGroups[0].acked.numPackets() != 2 {
++		t.Fatalf("overlap counted duplicate ACK: %+v", c.packetGroups)
++	}
++}
++
++func TestDedupConcurrentFeedback(t *testing.T) {
++	p := newPacketTracker(packetTrackerParams{Logger: logger.GetLogger()})
++	p.sequenceNumber = 100
++	for i := 0; i < 100; i++ {
++		p.RecordPacketSendAndGetSequenceNumber(int64(1000+i*100), 1200, false, ccutils.ProbeClusterIdInvalid, false)
++	}
++	var wg sync.WaitGroup
++	for k := 0; k < 8; k++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for i := 0; i < 100; i++ {
++				p.RecordPacketIndicationFromRemote(uint16(100+i), int64(10000+i*100))
++				p.RecordPacketIndicationFromRemote(uint16(100+i), 0)
++			}
++		}()
++	}
++	wg.Wait()
++	for i := 0; i < 100; i++ {
++		if p.getPacketInfoExisting(uint16(100+i)).feedbackState != packetFeedbackReceived {
++			t.Fatal("ACK state lost")
++		}
++	}
++}

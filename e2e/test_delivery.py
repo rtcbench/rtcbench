@@ -9,10 +9,11 @@ Adding a new scenario: add one tuple to the relevant SCENARIOS list.
 No Makefile changes needed — pytest discovers and names the test automatically.
 """
 import pytest
+import yaml
 
 from helpers import (
     JANUS_NETWORK, JITSI_NETWORK, LIVEKIT_NETWORK, MEDIASOUP_NETWORK,
-    PLUGIN_ENV, rtcbench_run, poll_health, record_result,
+    PLUGIN_ENV, REPO_ROOT, rtcbench_run, poll_health, record_result,
 )
 
 JANUS_SCENARIOS = [
@@ -116,33 +117,39 @@ def test_livekit_delivery(livekit_infra, test_video_dir, config, min_active, tim
         assert v["smooth_fps"] > 0, f"{v['nickname']}: fps is 0"
 
 
-@pytest.mark.xdist_group("livekit")
-def test_livekit_mixed_role(livekit_infra, test_video_dir):
-    """
-    Mixed-role full conference: every participant has role "both": it publishes
-    its own video AND subscribes to all others. 3 full participants => each
-    receives the other 2 => 6 healthy viewer stat streams. The existence of
-    those streams proves all 3 participants also published (otherwise there
-    would be nothing to receive). This is the rebuttal's "mixed-role" capability.
-    """
-    with rtcbench_run("smoke-3both.yml", test_video_dir, network=LIVEKIT_NETWORK, env=PLUGIN_ENV["livekit"]) as (url, _proc):
-        try:
-            result = poll_health(url, 180, min_active=6)
-        except TimeoutError as e:
-            pytest.fail(str(e))
+@pytest.mark.parametrize("plugin,network", [
+    pytest.param("janus", JANUS_NETWORK, marks=pytest.mark.xdist_group("janus")),
+    pytest.param("jitsi", JITSI_NETWORK, marks=pytest.mark.xdist_group("jitsi")),
+    pytest.param("livekit", LIVEKIT_NETWORK, marks=pytest.mark.xdist_group("livekit")),
+    pytest.param("mediasoup", MEDIASOUP_NETWORK, marks=pytest.mark.xdist_group("mediasoup")),
+])
+@pytest.mark.parametrize("participants,video_fixture,min_bitrate", [
+    (3, "test_video_dir", 3_000_000),
+    (30, "test_video_dir_1mbps", 800_000),
+])
+def test_mixed_role(request, tmp_path, plugin, network, participants, video_fixture, min_bitrate):
+    request.getfixturevalue(f"{plugin}_infra")
+    video_dir = request.getfixturevalue(video_fixture)
+    config = yaml.safe_load((REPO_ROOT / "ci/smoke-3both.yml").read_text())
+    config["spec"]["conference"]["name"] = f"room-{1234 + participants}"
+    config["spec"]["conference"]["usersPerRoom"] = participants
+    config["spec"]["conference"]["cameras"]["perRoom"] = participants
+    path = tmp_path / "mixed.yml"
+    path.write_text(yaml.safe_dump(config))
+    streams = participants * (participants - 1)
+    with rtcbench_run(path, video_dir, network=network, env=PLUGIN_ENV[plugin]) as (url, _proc):
+        result = poll_health(url, 180, min_active=streams, min_bitrate_bps=min_bitrate)
 
-    record_result("livekit-mixed-3both", result)
-
+    record_result(f"{plugin}-mixed-{participants}both", result)
     active = [v for v in result["viewers"] if v["last_seen_ago_ms"] <= 30_000]
-    assert result["viewers_active"] >= 6, (
-        f"expected >=6 mixed-role viewer streams (3 participants x 2 peers), "
-        f"got {result['viewers_active']}"
-    )
+    assert len(active) == streams
+    receivers = {}
     for v in active:
-        assert v["smooth_bitrate_bps"] >= 3_000_000, (
-            f"{v['nickname']}: bitrate {v['smooth_bitrate_bps']/1000:.0f}kbps < 3000kbps"
-        )
-        assert v["smooth_fps"] > 0, f"{v['nickname']}: fps is 0"
+        participant = v["nickname"].rsplit("[", 1)[0]
+        receivers[participant] = receivers.get(participant, 0) + 1
+        assert v["smooth_bitrate_bps"] >= min_bitrate
+        assert v["smooth_fps"] > 0
+    assert sorted(receivers.values()) == [participants - 1] * participants
 
 
 @pytest.mark.xdist_group("mediasoup")

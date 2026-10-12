@@ -21,17 +21,18 @@ scripts/remote-e2e/config*.yml
 # Binary name from "go build"
 rtcbench
 rtcbench.exe
-ivf-svc
 !cmd/rtcbench
-!cmd/ivf-svc
 
 # Screenshot artifacts (keep verify.html, ignore image runs)
 e2e/screenshots/*/
 
 # Python
 __pycache__/
+.pytest_cache/
 
 # Go specific
+third_party/pion-webrtc/src/
+third_party/livekit-sdk-svc/src/
 *.exe
 *.exe~
 *.dll

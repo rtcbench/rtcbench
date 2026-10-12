@@ -96,6 +96,7 @@ services:
       - XMPP_SERVER=172.21.0.21
       - XMPP_DOMAIN=172.21.0.20
       - XMPP_AUTH_DOMAIN=auth.172.21.0.20
+      - XMPP_MUC_DOMAIN=conference.172.21.0.20
       - XMPP_INTERNAL_MUC_DOMAIN=internal-muc.172.21.0.20
       - XMPP_PORT=5222
       - JICOFO_AUTH_USER=focus
@@ -132,6 +133,9 @@ services:
       - JVB_ADVERTISE_IPS=172.21.0.23
       - JVB_PORT=10000
       - JVB_TCP_HARVESTER_DISABLED=true
+      - ENABLE_COLIBRI_WEBSOCKET=1
+      - JVB_WS_DOMAIN=172.21.0.20
+      - JVB_WS_SERVER_ID=jitsi-jvb
       - TZ=UTC
     networks:
       rtcbench-jitsi-net:
@@ -163,6 +167,8 @@ services:
       - XMPP_MUC_DOMAIN=conference.172.21.0.20
       - XMPP_BOSH_URL_BASE=http://172.21.0.21:5280
       - PUBLIC_URL=https://172.21.0.20
+      - ENABLE_COLIBRI_WEBSOCKET=1
+      - COLIBRI_WEBSOCKET_REGEX=jitsi-jvb
       - TZ=UTC
     networks:
       rtcbench-jitsi-net:

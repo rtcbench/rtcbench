@@ -2,7 +2,9 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/rtcbench/rtcbench/internal/core"
 )
 
 const config = `apiVersion: rtcbench/v1
@@ -187,6 +190,44 @@ func TestRunLifecycle(t *testing.T) {
 		if !strings.Contains(logs, want) {
 			t.Fatalf("server log missing %q:\n%s", want, logs)
 		}
+	}
+}
+
+type setupFailurePlugin struct{ core.Plugin }
+
+func (*setupFailurePlugin) Setup(context.Context, core.PluginEnv) error {
+	return errors.New("invalid camera file")
+}
+
+func TestRunFinishesAfterPluginSetupFailure(t *testing.T) {
+	s, h := newServer(t)
+	s.Register = func(c *core.Client) {
+		c.RegisterPlugin("setup-failure", func() core.Plugin { return &setupFailurePlugin{} })
+	}
+	rec := do(t, h, "POST", "/api/v1/runs", StartRequest{
+		Name:   "setup failure",
+		Config: strings.ReplaceAll(config, "$env:PLUGIN_ID", "setup-failure"),
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("start: %d %s", rec.Code, rec.Body)
+	}
+	var run Run
+	_ = json.NewDecoder(rec.Body).Decode(&run)
+	s.mu.Lock()
+	done := s.runs[run.ID].done
+	s.mu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("setup failure left the run running")
+	}
+	path := "/api/v1/runs/" + run.ID
+	_ = json.NewDecoder(do(t, h, "GET", path, nil).Body).Decode(&run)
+	if run.Status != StatusFailed || run.EndedAt == nil || !strings.Contains(run.Error, "invalid camera file") {
+		t.Fatalf("run: %+v", run)
+	}
+	if logs := do(t, h, "GET", path+"/logs/general", nil).Body.String(); !strings.Contains(logs, "invalid camera file") {
+		t.Fatalf("missing setup error in logs: %s", logs)
 	}
 }
 
@@ -522,5 +563,28 @@ func TestEnvSecrets(t *testing.T) {
 	<-done
 	if run.Env != nil {
 		t.Fatalf("run recorded overrides: %v", run.Env)
+	}
+}
+
+func TestRunListKeepsLargeMetricsInDetails(t *testing.T) {
+	s, h := newServer(t)
+	id := uuid.NewString()
+	summary := &core.RunMetricsSummary{Receivers: make([]core.ReceiverSummary, 20_000)}
+	s.runs[id] = &run{Run: Run{ID: id, Name: "Large conference", Status: StatusCompleted, Summary: summary}}
+	rec := do(t, h, "GET", "/api/v1/runs", nil)
+	var listed []Run
+	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Body.Len() > 1024 || len(listed) != 1 || listed[0].ID != id || listed[0].Summary != nil {
+		t.Fatalf("list contains unnecessary metrics: %d bytes", rec.Body.Len())
+	}
+	var detail Run
+	rec = do(t, h, "GET", "/api/v1/runs/"+id, nil)
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Summary == nil || len(detail.Summary.Receivers) != 20_000 {
+		t.Fatal("listing removed metrics from the run detail")
 	}
 }

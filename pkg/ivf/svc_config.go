@@ -12,6 +12,15 @@ type SVCResult struct {
 //   - mode "on": force SVC. overrideSL/overrideTL override auto-detection (0 = auto).
 //   - mode "off": force simple (non-SVC) path.
 func ResolveSVC(cameraPaths []string, mode string, overrideSL, overrideTL, targetBitrateBps int) SVCResult {
+	var probe *SVCProbe
+	if len(cameraPaths) > 0 {
+		probe, _ = ProbeSVC(cameraPaths[0])
+	}
+	probedLayers := 1
+	if probe != nil {
+		probedLayers = probe.NumSpatialLayers
+	}
+
 	switch mode {
 	case "off":
 		return SVCResult{}
@@ -20,14 +29,12 @@ func ResolveSVC(cameraPaths []string, mode string, overrideSL, overrideTL, targe
 		tl := overrideTL
 		if sl <= 0 || tl <= 0 {
 			// Auto-detect what we can from the IVF file.
-			if len(cameraPaths) > 0 {
-				if n, err := ProbeSVCLayers(cameraPaths[0]); err == nil && n > 1 {
-					if sl <= 0 {
-						sl = n
-					}
-					if tl <= 0 {
-						tl = 3
-					}
+			if probedLayers > 1 {
+				if sl <= 0 {
+					sl = probedLayers
+				}
+				if tl <= 0 {
+					tl = 3
 				}
 			}
 			if sl <= 0 {
@@ -37,22 +44,16 @@ func ResolveSVC(cameraPaths []string, mode string, overrideSL, overrideTL, targe
 				tl = 3
 			}
 		}
-		return SVCResult{Enabled: true, Config: buildSVCConfig(sl, tl, targetBitrateBps)}
+		return SVCResult{Enabled: true, Config: buildSVCConfig(sl, tl, targetBitrateBps, probe)}
 	default: // "auto"
-		numSL := 1
-		if len(cameraPaths) > 0 {
-			if n, err := ProbeSVCLayers(cameraPaths[0]); err == nil && n > 1 {
-				numSL = n
-			}
-		}
-		if numSL <= 1 {
+		if probedLayers <= 1 {
 			return SVCResult{}
 		}
-		return SVCResult{Enabled: true, Config: buildSVCConfig(numSL, 3, targetBitrateBps)}
+		return SVCResult{Enabled: true, Config: buildSVCConfig(probedLayers, 3, targetBitrateBps, probe)}
 	}
 }
 
-func buildSVCConfig(numSL, numTL, targetBitrateBps int) SVCConfig {
+func buildSVCConfig(numSL, numTL, targetBitrateBps int, probe *SVCProbe) SVCConfig {
 	cfg := SVCConfig{
 		NumSpatialLayers:  numSL,
 		NumTemporalLayers: numTL,
@@ -62,9 +63,20 @@ func buildSVCConfig(numSL, numTL, targetBitrateBps int) SVCConfig {
 	}
 	resolutions := [][2]uint16{{640, 360}, {1280, 720}, {1920, 1080}}
 	for i := range numSL {
-		ri := i + (3 - numSL)
+		ri := min(max(i+(3-numSL), 0), len(resolutions)-1)
 		cfg.Widths[i] = resolutions[ri][0]
 		cfg.Heights[i] = resolutions[ri][1]
+		if probe != nil && i < len(probe.Widths) && i < len(probe.Heights) && probe.Widths[i] > 0 && probe.Heights[i] > 0 {
+			cfg.Widths[i] = probe.Widths[i]
+			cfg.Heights[i] = probe.Heights[i]
+		}
+	}
+	if probe != nil && probe.NumSpatialLayers == numSL && probe.TotalBitrateBps > 0 {
+		cfg.LayerBitratesBps = append([]int(nil), probe.LayerBitratesBps...)
+		cfg.TargetBitrateBps = probe.TotalBitrateBps
+	}
+	if cfg.TargetBitrateBps <= 0 {
+		cfg.TargetBitrateBps = DefaultSVCTargetBitrateBps
 	}
 	return cfg
 }
@@ -74,7 +86,7 @@ func buildSVCConfig(numSL, numTL, targetBitrateBps int) SVCConfig {
 func ProbeAndBuildSVCConfig(paths []string, targetBitrateBps int) SVCConfig {
 	r := ResolveSVC(paths, "auto", 0, 0, targetBitrateBps)
 	if !r.Enabled {
-		return buildSVCConfig(1, 1, targetBitrateBps)
+		return buildSVCConfig(1, 1, targetBitrateBps, nil)
 	}
 	return r.Config
 }

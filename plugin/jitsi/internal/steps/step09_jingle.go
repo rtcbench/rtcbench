@@ -92,6 +92,23 @@ func Step09_WaitForJingleOffer(state *model.ConnectionState) error {
 			id := util.ExtractAttrInTag(respXML, "iq", "id")
 
 			state.RID++
+			features := []DiscoFeature{
+				{Var: "http://jitsi.org/tcc"},
+				{Var: "http://jabber.org/protocol/muc"},
+				{Var: "urn:xmpp:jingle:1"},
+				{Var: "urn:xmpp:jingle:apps:rtp:1"},
+				{Var: "urn:xmpp:jingle:apps:rtp:audio"},
+				{Var: "urn:xmpp:jingle:apps:rtp:video"},
+				{Var: "urn:xmpp:jingle:apps:dtls:0"},
+				{Var: "urn:xmpp:jingle:transports:ice-udp:1"},
+				{Var: "urn:ietf:rfc:5761"},
+				{Var: "urn:ietf:rfc:5888"},
+			}
+			if state.Sender {
+				// RTX (RFC 4588), which carries retransmissions and padding: without it Jicofo
+				// leaves RTX out for this participant and the bridge drops it.
+				features = append(features, DiscoFeature{Var: "urn:ietf:rfc:4588"})
+			}
 			response, marshalErr := marshalBOSH(state.RID, state.Sid, nil,
 				IQDiscoInfoResult{
 					From: state.Jid,
@@ -102,17 +119,7 @@ func Step09_WaitForJingleOffer(state *model.ConnectionState) error {
 						Identities: []DiscoIdentity{
 							{Category: "client", Type: "bot", Name: state.Nickname},
 						},
-						Features: []DiscoFeature{
-							{Var: "http://jabber.org/protocol/muc"},
-							{Var: "urn:xmpp:jingle:1"},
-							{Var: "urn:xmpp:jingle:apps:rtp:1"},
-							{Var: "urn:xmpp:jingle:apps:rtp:audio"},
-							{Var: "urn:xmpp:jingle:apps:rtp:video"},
-							{Var: "urn:xmpp:jingle:apps:dtls:0"},
-							{Var: "urn:xmpp:jingle:transports:ice-udp:1"},
-							{Var: "urn:ietf:rfc:5761"},
-							{Var: "urn:ietf:rfc:5888"},
-						},
+						Features: features,
 					},
 				},
 			)

@@ -5,10 +5,12 @@ t=0 0
 a=msid-semantic: WMS
 a=group:BUNDLE 0
 
-m=video 9 UDP/TLS/RTP/SAVPF 101
+m=video 9 UDP/TLS/RTP/SAVPF 101{{if .Sender}} 97{{end}}
 c=IN IP4 0.0.0.0
 a=rtpmap:101 VP9/90000
 a=fmtp:101 profile-id=0 max-fr=30;max-fs=12266
+{{if .Sender}}a=rtpmap:97 rtx/90000
+a=fmtp:97 apt=101{{end}}
 a=rtcp:9 IN IP4 0.0.0.0
 
 a=rtcp-fb:101 ccm fir

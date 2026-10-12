@@ -702,10 +702,15 @@ type CameraConfig struct {
 //   - Mode "auto": detect from IVF file. Non-SVC files use simple path, SVC files use SVC path.
 //   - Mode "on": force SVC path. SpatialLayers/TemporalLayers override auto-detection (0 = auto).
 //   - Mode "off": force simple path regardless of IVF file content.
+//
+// Ladder names a directory of IVF files that encode the camera recording at lower rates
+// with its key pictures (scripts/generate-svc-ivf.sh writes one). The sender then moves
+// between them as Chromium's encoder moves its rate. LiveKit-only at the plugin layer.
 type SVCCameraConfig struct {
 	Mode           string // "auto" (default), "on", "off"
 	SpatialLayers  int    // 1-3 when Mode="on", 0 = auto-detect from IVF
 	TemporalLayers int    // 1-3 when Mode="on", 0 = auto-detect from IVF
+	Ladder         string // directory of lower-rate encodings; "" = the recording alone
 }
 
 type YAMLCameraConfig struct {
@@ -722,6 +727,7 @@ type YAMLSVCCamConfig struct {
 	Mode           *string `yaml:"mode,omitempty"`
 	SpatialLayers  *int    `yaml:"spatialLayers,omitempty"`
 	TemporalLayers *int    `yaml:"temporalLayers,omitempty"`
+	Ladder         *string `yaml:"ladder,omitempty"`
 }
 
 var validSVCModes = []string{"auto", "on", "off"}
@@ -750,6 +756,9 @@ func (yc *YAMLSVCCamConfig) mustConvert() SVCCameraConfig {
 	}
 	if yc.TemporalLayers != nil {
 		c.TemporalLayers = *yc.TemporalLayers
+	}
+	if yc.Ladder != nil {
+		c.Ladder = *yc.Ladder
 	}
 	return c
 }
@@ -927,6 +936,8 @@ type ImpairmentConfig struct {
 type ImpairmentProfile struct {
 	Name         string
 	BandwidthBps int
+	BurstBytes   int
+	QueueLatency time.Duration
 	BaseLatency  time.Duration
 	JitterStddev time.Duration
 	LossPercent  int
@@ -960,6 +971,8 @@ type YAMLImpairmentConfig struct {
 
 type YAMLImpairmentProfile struct {
 	BandwidthKbps *int    `yaml:"bandwidthKbps,omitempty"`
+	BurstBytes    *int    `yaml:"burstBytes,omitempty"`
+	QueueLatency  *string `yaml:"queueLatency,omitempty"`
 	Latency       *string `yaml:"latency,omitempty"`
 	Jitter        *string `yaml:"jitter,omitempty"`
 	LossPercent   *int    `yaml:"lossPercent,omitempty"`
@@ -1010,6 +1023,15 @@ func validateImpairment(c *YAMLImpairmentConfig) []error {
 		}
 		if p.BandwidthKbps != nil && *p.BandwidthKbps < 0 {
 			errs = append(errs, ErrImpairmentProfileBandwidthNeg)
+		}
+		if p.BurstBytes != nil && *p.BurstBytes < 0 {
+			errs = append(errs, fmt.Errorf("impairment profile %q: burstBytes must be nonnegative", name))
+		}
+		if p.QueueLatency != nil {
+			d, err := time.ParseDuration(*p.QueueLatency)
+			if err != nil || d < 0 {
+				errs = append(errs, fmt.Errorf("impairment profile %q: invalid queueLatency %q", name, *p.QueueLatency))
+			}
 		}
 		if p.Latency != nil {
 			d, err := time.ParseDuration(*p.Latency)
@@ -1097,6 +1119,12 @@ func mustConvertImpairment(yc *YAMLImpairmentConfig) *ImpairmentConfig {
 		p := &ImpairmentProfile{Name: name}
 		if yp.BandwidthKbps != nil {
 			p.BandwidthBps = *yp.BandwidthKbps * 1000
+		}
+		if yp.BurstBytes != nil {
+			p.BurstBytes = *yp.BurstBytes
+		}
+		if yp.QueueLatency != nil {
+			p.QueueLatency, _ = time.ParseDuration(*yp.QueueLatency)
 		}
 		if yp.Latency != nil {
 			d, _ := time.ParseDuration(*yp.Latency)

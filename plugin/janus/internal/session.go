@@ -6,8 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rtcbench/rtcbench/pkg/log"
 	"github.com/google/uuid"
+	"github.com/rtcbench/rtcbench/pkg/log"
 )
 
 // Session manages one Janus HTTP session: runs an event-poll loop and
@@ -151,3 +151,7 @@ func (s *Session) dispatch(msg *JanusMsg) {
 		s.log.Errorf("event channel full, dropping: %s", msg.Janus)
 	}
 }
+
+func (s *Session) ID() int64 { return s.sessionID }
+
+func (s *Session) Done() <-chan struct{} { return s.ctx.Done() }

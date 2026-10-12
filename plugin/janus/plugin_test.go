@@ -2,11 +2,14 @@ package janus
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/goccy/go-yaml"
 	"github.com/rtcbench/rtcbench"
 	"github.com/rtcbench/rtcbench/pkg/log"
 )
@@ -14,6 +17,41 @@ import (
 type setupEnv struct {
 	rtcbench.PluginEnv
 	cfg *rtcbench.Config
+}
+
+func TestSetupRoomPublisherLimit(t *testing.T) {
+	var decoded map[string]any
+	if err := yaml.Unmarshal([]byte("maxPublishers: 30"), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []any{nil, 30, decoded["maxPublishers"], int64(30), float64(30), 29.5, 10, -1, ^uint64(0), "30"} {
+		t.Run(fmt.Sprint(value), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			}))
+			defer srv.Close()
+			settings := map[string]any{cfgServerRoot: srv.URL}
+			if value != nil {
+				settings["maxPublishers"] = value
+			}
+			cfg := &rtcbench.Config{}
+			cfg.Spec.Conference.UsersPerRoom = 15
+			cfg.Spec.PluginConfig = map[string]any{PluginID: settings}
+			p := &Plugin{}
+			err := p.Setup(context.Background(), setupEnv{cfg: cfg})
+			valid := value == nil || value == 30 || value == decoded["maxPublishers"] || value == int64(30) || value == float64(30)
+			if err == nil || strings.Contains(err.Error(), "maxPublishers") == valid {
+				t.Fatalf("limit %v: %v", value, err)
+			}
+			want := 15
+			if valid && value != nil {
+				want = 30
+			}
+			if valid && p.publishers != want {
+				t.Fatalf("limit %v: publishers=%d", value, p.publishers)
+			}
+		})
+	}
 }
 
 func (e setupEnv) Config() *rtcbench.Config   { return e.cfg }

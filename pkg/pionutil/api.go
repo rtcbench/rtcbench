@@ -3,11 +3,15 @@ package pionutil
 import (
 	"fmt"
 	"net"
+	"sync/atomic"
 
 	"github.com/pion/dtls/v3"
+	"github.com/pion/interceptor"
+	"github.com/pion/interceptor/pkg/nack"
 	"github.com/pion/logging"
 	"github.com/pion/transport/v4/vnet"
 	"github.com/pion/webrtc/v4"
+	"github.com/rtcbench/rtcbench/pkg/gcc"
 	"github.com/rtcbench/rtcbench/pkg/log"
 )
 
@@ -15,6 +19,9 @@ type apiConfig struct {
 	forceActiveDTLS bool
 	extraOpts       []func(*webrtc.API)
 	impairment      *ImpairmentBinding
+
+	interceptors      []interceptor.Factory
+	keyframeRequested *atomic.Bool
 }
 
 type ImpairmentBinding struct {
@@ -62,6 +69,38 @@ func (r *ImpairmentRouter) Start() error {
 	return r.router.Start()
 }
 
+func (r *ImpairmentRouter) UpdateProfile(name string, profile *ImpairmentProfile) error {
+	if profile == nil || profile.BandwidthBps < 0 || profile.BurstBytes < 0 || profile.QueueLatency < 0 || profile.BaseLatency < 0 || profile.JitterStddev < 0 || profile.LossPercent < 0 || profile.LossPercent > 100 {
+		return fmt.Errorf("impairment: invalid profile")
+	}
+	r.proxy.profilesMu.Lock()
+	defer r.proxy.profilesMu.Unlock()
+	matched := make(map[string]bool)
+	for ip, current := range r.proxy.profiles {
+		if current.Name == name {
+			updated := *profile
+			updated.Name = name
+			r.proxy.profiles[ip] = &updated
+			matched[ip] = true
+		}
+	}
+	if len(matched) == 0 {
+		return fmt.Errorf("impairment: unknown profile %q", name)
+	}
+	r.proxy.listeners.Range(func(_, value any) bool {
+		value.(*proxyPortForwarder).endpoints.Range(func(_, value any) bool {
+			endpoint := value.(*proxyEndpoint)
+			if addr, ok := endpoint.vnetClientAddr.(*net.UDPAddr); ok && matched[addr.IP.String()] {
+				endpoint.uplink.UpdateProfile(profile)
+				endpoint.downlink.UpdateProfile(profile)
+			}
+			return true
+		})
+		return true
+	})
+	return nil
+}
+
 func (r *ImpairmentRouter) Stop() error {
 	if r.proxy != nil {
 		_ = r.proxy.Close()
@@ -77,6 +116,14 @@ func WithForceActiveDTLS() Option {
 
 func WithAPIOption(opt func(*webrtc.API)) Option {
 	return func(c *apiConfig) { c.extraOpts = append(c.extraOpts, opt) }
+}
+
+func WithInterceptors(factories []interceptor.Factory) Option {
+	return func(c *apiConfig) { c.interceptors = append([]interceptor.Factory{}, factories...) }
+}
+
+func WithKeyframeRequested(requested *atomic.Bool) Option {
+	return func(c *apiConfig) { c.keyframeRequested = requested }
 }
 
 func WithImpairment(b *ImpairmentBinding) Option {
@@ -135,6 +182,16 @@ func NewAPI(clientIP string, vp9PT uint8, opts ...Option) (*webrtc.API, error) {
 	}, webrtc.RTPCodecTypeVideo); err != nil {
 		return nil, fmt.Errorf("register VP9 codec: %w", err)
 	}
+	rtxPT := webrtc.PayloadType(99)
+	if rtxPT == webrtc.PayloadType(vp9PT) {
+		rtxPT = 100
+	}
+	if err := m.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: "video/rtx", ClockRate: 90000, SDPFmtpLine: fmt.Sprintf("apt=%d", vp9PT)},
+		PayloadType: rtxPT,
+	}, webrtc.RTPCodecTypeVideo); err != nil {
+		return nil, fmt.Errorf("register VP9 RTX codec: %w", err)
+	}
 	m.RegisterFeedback(webrtc.RTCPFeedback{Type: webrtc.TypeRTCPFBTransportCC}, webrtc.RTPCodecTypeVideo)
 	m.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{
 		URI: "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
@@ -144,9 +201,33 @@ func NewAPI(clientIP string, vp9PT uint8, opts ...Option) (*webrtc.API, error) {
 		webrtc.WithSettingEngine(se),
 		webrtc.WithMediaEngine(m),
 	}
+	registry := &interceptor.Registry{}
+	registry.Add(gcc.NACKRepairFactory{})
+	if cfg.interceptors == nil {
+		if err := webrtc.RegisterDefaultInterceptorsWithOptions(m, registry, webrtc.WithNackGeneratorOptions(nack.GeneratorMaxNacksPerPacket(10))); err != nil {
+			return nil, fmt.Errorf("register default interceptors: %w", err)
+		}
+	}
+	for _, factory := range cfg.interceptors {
+		registry.Add(factory)
+	}
+	if cfg.keyframeRequested != nil {
+		registry.Add(gcc.KeyframeRequestInterceptor{Requested: cfg.keyframeRequested})
+	}
+	m.RegisterFeedback(webrtc.RTCPFeedback{Type: "nack"}, webrtc.RTPCodecTypeVideo)
+	m.RegisterFeedback(webrtc.RTCPFeedback{Type: "nack", Parameter: "pli"}, webrtc.RTPCodecTypeVideo)
+	apiOpts = append(apiOpts, webrtc.WithInterceptorRegistry(registry))
 	apiOpts = append(apiOpts, cfg.extraOpts...)
 
 	return webrtc.NewAPI(apiOpts...), nil
+}
+
+func ReadSenderRTCP(sender *webrtc.RTPSender) {
+	for {
+		if _, _, err := sender.ReadRTCP(); err != nil {
+			return
+		}
+	}
 }
 
 func RegisterLoggingCallbacks(l *log.Logger, pc *webrtc.PeerConnection) {

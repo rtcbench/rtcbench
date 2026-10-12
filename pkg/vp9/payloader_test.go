@@ -35,7 +35,7 @@ func TestSVCPayloader_KeyframeBaseLayer(t *testing.T) {
 	assertBit(t, "I", desc.I, 1)
 	assertBit(t, "P", desc.P, 0) // keyframe
 	assertBit(t, "L", desc.L, 1)
-	assertBit(t, "F", desc.F, 0)
+	assertBit(t, "F", desc.F, 1)
 	assertBit(t, "B", desc.B, 1) // first packet
 	assertBit(t, "E", desc.E, 1) // last packet (single)
 	assertBit(t, "V", desc.V, 1) // SS present on keyframe
@@ -66,22 +66,25 @@ func TestSVCPayloader_NonKeyframe(t *testing.T) {
 		t.Fatalf("parse descriptor: %v", err)
 	}
 
-	assertBit(t, "P", desc.P, 1)   // non-keyframe
-	assertBit(t, "L", desc.L, 1)   // always set
-	assertBit(t, "V", desc.V, 0)   // no SS on non-keyframe
+	assertBit(t, "P", desc.P, 1) // non-keyframe
+	assertBit(t, "L", desc.L, 1) // always set
+	assertBit(t, "V", desc.V, 0) // no SS on non-keyframe
 	assertBit(t, "SID", desc.SID, 1)
 	assertBit(t, "TID", desc.TID, 2)
 	assertBit(t, "DBit", desc.DBit, 1) // SID>0 → inter-layer dependency
 	assertBit(t, "UBit", desc.UBit, 1) // TID>0 → switching up point
+
+	payloads = p.PayloadSVC(1200, frameData, SVCFrameInfo{SID: 0, TID: 0})
+	if err := ParseVP9PayloadDescriptor(payloads[0], &desc); err != nil {
+		t.Fatal(err)
+	}
+	assertBit(t, "UBit", desc.UBit, 0)
 }
 
 func TestSVCPayloader_Fragmentation(t *testing.T) {
 	p := newTestPayloader()
 
 	// 2000 bytes of frame data with MTU=1200 should fragment into 2 packets.
-	// Header is 5 bytes base + SS (~13 bytes for keyframe) = 18 on first, 5 on rest.
-	// First packet: 1200 - 18 = 1182 bytes of payload
-	// Second packet: 2000 - 1182 = 818 bytes + 5 header = 823
 	frameData := bytes.Repeat([]byte{0xBB}, 2000)
 
 	payloads := p.PayloadSVC(1200, frameData, SVCFrameInfo{
@@ -145,31 +148,37 @@ func TestSVCPayloader_PictureIDAdvance(t *testing.T) {
 	}
 }
 
-func TestSVCPayloader_TL0PicIdx(t *testing.T) {
-	p := newTestPayloader()
-	frameData := []byte{0x01}
-
-	// TID=0 → TL0PICIDX should increment
-	p.PayloadSVC(1200, frameData, SVCFrameInfo{SID: 0, TID: 0, IsKeyframe: true})
-	p.AdvancePicture(0) // TID=0 → tl0PicIdx becomes 1
-
-	payloads := p.PayloadSVC(1200, frameData, SVCFrameInfo{SID: 0, TID: 0, IsKeyframe: false})
-	var desc PayloadDescriptor
-	ParseVP9PayloadDescriptor(payloads[0], &desc)
-	if desc.TL0PicIdx != 1 {
-		t.Fatalf("TL0PICIDX: got %d, want 1", desc.TL0PicIdx)
-	}
-
-	p.AdvancePicture(0) // TID=0 again → tl0PicIdx becomes 2
-
-	// TID=2 → TL0PICIDX should NOT increment
-	p.PayloadSVC(1200, frameData, SVCFrameInfo{SID: 0, TID: 2, IsKeyframe: false})
-	p.AdvancePicture(2) // TID=2 → tl0PicIdx stays at 2
-
-	payloads = p.PayloadSVC(1200, frameData, SVCFrameInfo{SID: 0, TID: 0, IsKeyframe: false})
-	ParseVP9PayloadDescriptor(payloads[0], &desc)
-	if desc.TL0PicIdx != 2 {
-		t.Fatalf("TL0PICIDX after TID=2: got %d, want 2", desc.TL0PicIdx)
+func TestSVCPayloader_FlexibleReferences(t *testing.T) {
+	for _, pattern := range [][]uint8{{0}, {0, 1}, {0, 2, 1, 2}} {
+		p := newTestPayloader()
+		p.Config.NumTemporalLayers = map[int]int{1: 1, 2: 2, 4: 3}[len(pattern)]
+		for picture := 0; picture < 9; picture++ {
+			tid := pattern[picture%len(pattern)]
+			for sid := uint8(0); sid < 3; sid++ {
+				raw := p.PayloadSVC(1200, []byte{0xde, 0xad}, SVCFrameInfo{SID: sid, TID: tid, IsKeyframe: picture == 0})[0]
+				var d PayloadDescriptor
+				if err := ParseVP9PayloadDescriptor(raw, &d); err != nil {
+					t.Fatal(err)
+				}
+				if d.F != 1 || d.PictureID != uint16(picture) || !bytes.Equal(raw[d.ByteLength:], []byte{0xde, 0xad}) {
+					t.Fatalf("bad flexible descriptor: %+v", d)
+				}
+				if picture > 0 {
+					want := uint8(1)
+					if tid == 0 {
+						want = uint8(len(pattern))
+					} else if len(pattern) == 4 && tid == 1 {
+						want = 2
+					}
+					if raw[4] != want<<1 || d.ByteLength != 5 {
+						t.Fatalf("layers=%d picture=%d SID=%d reference=%x length=%d", p.Config.NumTemporalLayers, picture, sid, raw[4], d.ByteLength)
+					}
+				} else if sid > 0 && d.ByteLength != 4 {
+					t.Fatal("key upper layer contains temporal reference")
+				}
+			}
+			p.AdvancePicture(tid)
+		}
 	}
 }
 
@@ -193,9 +202,9 @@ func TestSVCPayloader_SSResolutions(t *testing.T) {
 	ParseVP9PayloadDescriptor(payloads[0], &desc)
 	assertBit(t, "V", desc.V, 1)
 
-	// The SS data starts at byte 5 (after flags + PID + layer + TL0PICIDX).
+	// The SS data starts at byte 4 (after flags + PID + layer).
 	// SS format: [N_S|Y|G|---] then [W_hi, W_lo, H_hi, H_lo] * (N_S+1)
-	ssOff := 5
+	ssOff := 4
 	ssHeader := payloads[0][ssOff]
 	nS := int(ssHeader>>5) + 1
 	if nS != 3 {
@@ -222,6 +231,14 @@ func TestSVCPayloader_SSResolutions(t *testing.T) {
 			t.Fatalf("layer %d height: got %d, want %d", i, h, wantH)
 		}
 		off += 4 // next layer
+	}
+}
+
+func TestSVCPayloader_FlexibleSSOmitsGOF(t *testing.T) {
+	p := newTestPayloader()
+	ss := p.buildSS()
+	if ss[0]&0x08 != 0 || len(ss) != 13 {
+		t.Fatalf("flexible SS unexpectedly includes GOF: %x", ss)
 	}
 }
 

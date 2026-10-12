@@ -36,6 +36,7 @@ var (
 	ErrCannotJoinRoom        = errors.New("cannot join room")
 	ErrConnectionNotJoined   = errors.New("connection not joined")
 	ErrUnknownPlugin         = errors.New("unknown plugin")
+	ErrPluginSetup           = errors.New("plugin setup failed")
 	ErrUnknownScenario       = errors.New("unknown scenario")
 	ErrConnectionExists      = errors.New("connection already exists")
 	ErrUserExists            = errors.New("user already exists")
@@ -251,11 +252,11 @@ func (c *Client) SetupPlugin(ctx context.Context, pluginID string) error {
 	c.mu.Unlock()
 
 	if err := c.ensureImpairmentRouter(); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrPluginSetup, err)
 	}
 
 	if err := plugin.Setup(ctx, c.env); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrPluginSetup, err)
 	}
 
 	c.mu.Lock()

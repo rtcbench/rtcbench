@@ -1,6 +1,7 @@
 package ivf
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/rtcbench/rtcbench/pkg/vp9"
@@ -14,6 +15,9 @@ func TestBuildSuperframeRoundTrip(t *testing.T) {
 	}
 
 	sf := BuildSuperframe(frames)
+	if want := []byte{0xC2, 3, 4, 2, 0xC2}; !bytes.Equal(sf[len(sf)-len(want):], want) {
+		t.Fatalf("superframe index: got %x, want %x", sf[len(sf)-len(want):], want)
+	}
 
 	parsed, err := vp9.ParseSuperframe(sf)
 	if err != nil {
@@ -59,6 +63,9 @@ func TestBuildSuperframeLargeFrames(t *testing.T) {
 	frames := [][]byte{big, {0x01}, big}
 
 	sf := BuildSuperframe(frames)
+	if want := []byte{0xCA, 0x2C, 1, 1, 0, 0x2C, 1, 0xCA}; !bytes.Equal(sf[len(sf)-len(want):], want) {
+		t.Fatalf("two-byte superframe index: got %x, want %x", sf[len(sf)-len(want):], want)
+	}
 
 	parsed, err := vp9.ParseSuperframe(sf)
 	if err != nil {

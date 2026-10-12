@@ -2,10 +2,12 @@ package ivf
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"time"
 
 	"github.com/pion/webrtc/v4/pkg/media/ivfreader"
+	"github.com/rtcbench/rtcbench/pkg/vp9"
 )
 
 // FrameSource provides frames for the send loop. Each call to NextFrame
@@ -25,6 +27,8 @@ type diskSource struct {
 	num    uint32
 	den    uint32
 	prevTS *uint64
+
+	pending *Frame
 }
 
 // NewDiskSource returns a FrameSource that reads IVF files from disk.
@@ -45,6 +49,11 @@ func (s *diskSource) Close() error {
 }
 
 func (s *diskSource) NextFrame() ([]byte, time.Duration, error) {
+	if s.pending != nil {
+		frame := s.pending
+		s.pending = nil
+		return frame.Data, frame.Duration, nil
+	}
 	defaultDur := 33 * time.Millisecond
 
 	for {
@@ -74,6 +83,9 @@ func (s *diskSource) NextFrame() ([]byte, time.Duration, error) {
 			continue
 		}
 
+		if s.num > 0 && s.den > 0 {
+			defaultDur = time.Duration(int64(time.Second) * int64(s.num) / int64(s.den))
+		}
 		dur := defaultDur
 		// pion/webrtc v4 pre-converts timestamps: Timestamp = raw_pts * den / num.
 		// Duration between v4 timestamps: delta * num^2 / den^2 seconds.
@@ -88,6 +100,29 @@ func (s *diskSource) NextFrame() ([]byte, time.Duration, error) {
 		s.prevTS = &ts
 
 		return frame, dur, nil
+	}
+}
+
+func (s *diskSource) SkipToKeyframe() bool {
+	startIdx := -1
+	var startOffset int64
+	for {
+		data, dur, err := s.NextFrame()
+		if err != nil {
+			return false
+		}
+		offset, err := s.file.Seek(0, io.SeekCurrent)
+		if err != nil || (s.idx == startIdx && offset == startOffset) {
+			return false
+		}
+		if startIdx == -1 {
+			startIdx, startOffset = s.idx, offset
+		}
+		frames, err := vp9.ParseSuperframe(data)
+		if err == nil && len(frames) > 0 && isRawKeyframe(frames[0].Data) {
+			s.pending = &Frame{Data: data, Duration: dur}
+			return true
+		}
 	}
 }
 
@@ -115,4 +150,19 @@ func (s *memSource) NextFrame() ([]byte, time.Duration, error) {
 		s.fileIdx = (s.fileIdx + 1) % len(s.cams.Files)
 	}
 	return f.Data, f.Duration, nil
+}
+
+func (s *memSource) SkipToKeyframe() bool {
+	startFile, startFrame := s.fileIdx, s.frameIdx
+	for {
+		data := s.cams.Files[s.fileIdx][s.frameIdx].Data
+		frames, err := vp9.ParseSuperframe(data)
+		if err == nil && len(frames) > 0 && isRawKeyframe(frames[0].Data) {
+			return true
+		}
+		_, _, _ = s.NextFrame()
+		if s.fileIdx == startFile && s.frameIdx == startFrame {
+			return false
+		}
+	}
 }

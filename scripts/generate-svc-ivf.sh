@@ -1,27 +1,40 @@
 #!/usr/bin/env bash
-# Generate a VP9 SVC IVF file from 1080p30.mp4.
+# Generate a VP9 SVC IVF file from a video source.
 #
 # Produces 3 spatial layers (270p / 540p / 1080p) × 3 temporal layers
-# at ~3.5 Mbps aggregate using vpxenc.
+# at 30 fps and ~3.5 Mbps aggregate by default.
 #
 # Prerequisites:
 #   - ffmpeg (for MP4 → Y4M conversion)
-#   - vpxenc (from libvpx-tools / libvpx)
+#   - vp9_spatial_svc_encoder (libvpx's examples; VP9_SVC_ENCODER overrides its path)
 #
 # Usage:
-#   ./generate-svc-ivf.sh [input.mp4] [output.ivf]
+#   ./generate-svc-ivf.sh [input.mp4] [output.ivf] [fps] [bitrate_kbps] [ladder_dir]
+#
+# With ladder_dir it also encodes the video at lower rates for cameras.svc.ladder, with the
+# same flags and key pictures: each total split over 270p/540p/1080p as Chromium's
+# SvcRateAllocator would (svc_rate_allocator.cc, svc_config.cc limits; WebRTC 5a7e0ff5),
+# with two spatial layers below its 1425 kbps start rate for the third. The same video scaled to
+# 1280x720 is encoded too (180p/360p/720p), the size Chromium's quality scaler falls back to
+# when the encoder's quantizer runs high.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 MP4="${1:-$DIR/../videos/1080p30.mp4}"
 IVF="${2:-$DIR/../videos/svc-1080p30.ivf}"
+FPS="${3:-30}"
+BITRATE="${4:-3500}"
+LADDER="${5:-}"
+ENCODER="${VP9_SVC_ENCODER:-vp9_spatial_svc_encoder}"
+(( BITRATE > 1000 )) || { echo "bitrate_kbps must exceed the lower layers' 1000 kbps" >&2; exit 1; }
+TOP=$((BITRATE - 1000))
 
-if [ -f "$IVF" ]; then
+if [ -f "$IVF" ] && { [ -z "$LADDER" ] || [ -d "$LADDER" ]; }; then
     echo "exists: $IVF ($(du -h "$IVF" | cut -f1))"
     exit 0
 fi
 
-for cmd in ffmpeg vpxenc; do
+for cmd in ffmpeg "$ENCODER"; do
     if ! command -v "$cmd" &>/dev/null; then
         echo "error: $cmd not found. Install it first." >&2
         exit 1
@@ -32,25 +45,109 @@ done
 
 mkdir -p "$(dirname "$IVF")"
 
-Y4M="$(mktemp -t svc-XXXXXX.y4m)"
+Y4M="$(mktemp)"
 trap 'rm -f "$Y4M"' EXIT
 
 echo "Converting $MP4 → Y4M..."
-ffmpeg -i "$MP4" -an -pix_fmt yuv420p "$Y4M" -y -loglevel warning
+ffmpeg -i "$MP4" -an -vf scale=1920:1080 -r "$FPS" -pix_fmt yuv420p -f yuv4mpegpipe "$Y4M" -y -loglevel warning
 
-echo "Encoding VP9 SVC (3 spatial × 3 temporal layers, ~3.5 Mbps)..."
-vpxenc "$Y4M" -o "$IVF" \
-    --codec=vp9 \
-    --target-bitrate=3500 \
-    --min-q=2 --max-q=52 \
-    --end-usage=cbr \
-    --svc \
-    --svc-num-spatial-layers=3 \
-    --svc-num-temporal-layers=3 \
-    --svc-bitrates=200,800,3500 \
-    --svc-frame-scale-factor=4/1,2/1,1/1 \
-    --kf-max-dist=30 \
-    -w 1920 -h 1080 --fps=30/1 \
-    --passes=1
+if [ ! -f "$IVF" ]; then
+    echo "Encoding VP9 SVC (3 spatial × 3 temporal layers, $BITRATE kbps, $FPS fps)..."
+    # The example defaults to 3600 frames; allow it to reach the input's EOF.
+    "$ENCODER" "$Y4M" -o "$IVF" \
+        --frames=4294967295 \
+        --target-bitrate="$BITRATE" \
+        --min-q=2,2,2 --max-q=52,52,52 \
+        --rc-end-usage=1 --lag-in-frames=0 --drop-frame=0 \
+        --spatial-layers=3 --temporal-layers=3 --temporal-layering-mode=3 \
+        --bitrates="100,150,200,400,600,800,$((TOP/2)),$((TOP*3/4)),$TOP" \
+        --scale-factors=1/4,1/2,1/1 --inter-layer-pred=0 \
+        --kf-dist=32 --speed=8 --threads=2 \
+        -w 1920 -h 1080 --timebase="1/$FPS"
+    echo "Created: $IVF ($(du -h "$IVF" | cut -f1))"
+fi
 
-echo "Created: $IVF ($(du -h "$IVF" | cut -f1))"
+[ -n "$LADDER" ] || exit 0
+mkdir -p "$LADDER"
+name="$(basename "$IVF" .ivf)"
+pids=()
+# encode_rows <y4m> <width> <height> <name suffix> reads rows of total_kbps and the spatial layer
+# rates in kbps from stdin; temporal layers take 50/75/100 % of each.
+encode_rows() {
+    local y4m=$1 w=$2 h=$3 suffix=$4 total s0 s1 s2
+    while read -r total s0 s1 s2; do
+        # Steps are ~1.08x apart; leave out those within a step of the recording itself.
+        (( total * 108 <= BITRATE * 100 )) || continue
+        layers=3 scales=1/4,1/2,1/1 q=2,2,2 qmax=52,52,52 sum=$((s0 + s1))
+        rates="$((s0/2)),$((s0*3/4)),$s0,$((s1/2)),$((s1*3/4)),$s1"
+        if [ "$s2" = - ]; then
+            layers=2 scales=1/4,1/2 q=2,2 qmax=52,52
+        else
+            rates="$rates,$((s2/2)),$((s2*3/4)),$s2"
+            sum=$((sum + s2))
+        fi
+        # libvpx will not start when the layer rates add up to more than the target.
+        "$ENCODER" "$y4m" -o "$LADDER/$name$suffix-$total.ivf" \
+            --frames=4294967295 \
+            --target-bitrate="$sum" \
+            --min-q="$q" --max-q="$qmax" \
+            --rc-end-usage=1 --lag-in-frames=0 --drop-frame=0 \
+            --spatial-layers="$layers" --temporal-layers=3 --temporal-layering-mode=3 \
+            --bitrates="$rates" \
+            --scale-factors="$scales" --inter-layer-pred=0 \
+            --kf-dist=32 --speed=8 --threads=2 \
+            -w "$w" -h "$h" --timebase="1/$FPS" > /dev/null &
+        pids+=($!)
+    done
+}
+encode_rows "$Y4M" 1920 1080 "" <<'RATES'
+550 195 355 -
+590 209 381 -
+640 227 413 -
+690 245 445 -
+750 257 493 -
+810 257 553 -
+870 257 613 -
+940 257 683 -
+1020 257 763 -
+1100 257 843 -
+1430 234 425 772
+1540 251 457 831
+1670 257 512 901
+1800 257 571 972
+1950 257 640 1053
+2100 257 709 1134
+2270 257 788 1225
+2450 257 870 1323
+2650 257 879 1514
+2860 257 879 1724
+RATES
+Y4M720="$(mktemp)"
+trap 'rm -f "$Y4M" "$Y4M720"' EXIT
+ffmpeg -i "$Y4M" -vf scale=1280:720 -pix_fmt yuv420p -f yuv4mpegpipe "$Y4M720" -y -loglevel warning
+encode_rows "$Y4M720" 1280 720 "-720p" <<'RATES'
+300 106 194 -
+330 117 213 -
+360 128 232 -
+400 142 258 -
+430 142 288 -
+470 142 328 -
+510 142 368 -
+560 142 418 -
+900 142 272 486
+970 142 304 524
+1050 142 341 567
+1130 142 378 610
+1220 142 418 660
+1320 142 418 760
+1430 142 418 870
+1540 142 418 980
+1670 142 418 1110
+1800 142 418 1240
+1950 142 418 1390
+2084 142 418 1524
+RATES
+for pid in "${pids[@]}"; do
+    wait "$pid"
+done
+echo "Created ladder: $LADDER ($(ls "$LADDER" | wc -l) encodings)"

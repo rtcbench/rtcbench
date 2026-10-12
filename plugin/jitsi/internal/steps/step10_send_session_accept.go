@@ -43,7 +43,8 @@ func extractHostCandidate(sdp string) HostCandidate {
 	return HostCandidate{}
 }
 
-func buildSessionAcceptIQ(state *model.ConnectionState, videoSenders string, videoSources []RTPSource) (IQJingle, error) {
+// An FID group in groups also advertises VP9's RTX payload type, as Jitsi Meet does (97, apt=101).
+func buildSessionAcceptIQ(state *model.ConnectionState, videoSenders string, videoSources []RTPSource, groups ...SSRCGroup) (IQJingle, error) {
 	if state.LocalSDP == "" {
 		return IQJingle{}, fmt.Errorf("LocalSDP is empty")
 	}
@@ -116,13 +117,20 @@ func buildSessionAcceptIQ(state *model.ConnectionState, videoSenders string, vid
 				},
 			},
 		},
-		Sources: videoSources,
-		RTCPMux: &RTCPMuxElem{},
+		Sources:    videoSources,
+		SSRCGroups: groups,
+		RTCPMux:    &RTCPMuxElem{},
 		HeaderExts: []RTPHeaderExt{
 			{ID: "3", URI: "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time"},
 			{ID: "5", URI: "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"},
 		},
 		ExtmapAllowMixed: &ExtmapAllowMixed{},
+	}
+	for _, g := range groups {
+		if g.Semantics == "FID" {
+			videoDesc.PayloadTypes = append(videoDesc.PayloadTypes, PayloadType{ID: "97", Name: "rtx", Clockrate: "90000", Parameters: []RTPParameter{{Name: "apt", Value: "101"}}})
+			break
+		}
 	}
 
 	iq := IQJingle{

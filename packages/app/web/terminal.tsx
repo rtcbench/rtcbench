@@ -18,9 +18,9 @@ export default function Terminal({ target = "" }: { target?: string }) {
   const endpoint = "/terminal?" + query;
 
   useEffect(() => {
-    refresh?.(() => terminal.current?.reconnect());
+    refresh?.(() => terminal.current?.reconnect(), status === "Disconnected");
     return () => refresh?.();
-  }, [refresh]);
+  }, [refresh, status]);
 
   const connect = useCallback(async () => {
     setName((await request<{ name: string }>("GET", endpoint)).name);

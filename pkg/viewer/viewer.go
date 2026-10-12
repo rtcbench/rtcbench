@@ -3,11 +3,15 @@ package viewer
 import (
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"path/filepath"
 	"time"
 
+	"github.com/pion/interceptor"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
+	"github.com/rtcbench/rtcbench/pkg/gcc"
 	"github.com/rtcbench/rtcbench/pkg/pcap"
 	"github.com/rtcbench/rtcbench/pkg/vp9"
 	"github.com/rtcbench/rtcbench/pkg/vp9_stats"
@@ -25,11 +29,18 @@ const (
 	// DefaultPLIMinIntervalNS is the minimum nanoseconds between PLI sends
 	// (100 ms). Shared across all plugins.
 	DefaultPLIMinIntervalNS = 100_000_000
+
+	DefaultSampleInterval = time.Second
 )
 
 // Viewer connects to a conference and receives 1 VP9 video stream
 type Viewer struct {
-	track       *webrtc.TrackRemote
+	track interface {
+		Read([]byte) (int, interceptor.Attributes, error)
+		SSRC() webrtc.SSRC
+		RtxSSRC() webrtc.SSRC
+		SetReadDeadline(time.Time) error
+	}
 	receiver    *webrtc.RTPReceiver
 	input       chan<- vp9_stats.VideoQualitySample
 	nickname    string
@@ -47,9 +58,14 @@ type Config struct {
 	TrackBufferSize   int    `json:"track_buffer_size"`
 	StatsBufferSize   int    `json:"stats_buffer_size"`
 	PacketCaptureDir  string `json:"packet_capture_dir"` // if non-empty, write pcap file here
+
+	SampleInterval time.Duration `json:"sample_interval"`
 }
 
 func (c *Config) verify() error {
+	if c.SampleInterval < 0 {
+		return fmt.Errorf("invalid config: SampleInterval (%v) must be >= 0", c.SampleInterval)
+	}
 	if c.VP9RTPPayloadType < 0 || c.VP9RTPPayloadType > 255 {
 		return fmt.Errorf("invalid config: VP9RTPPayloadType (%d) out of range [0..255]",
 			c.VP9RTPPayloadType)
@@ -129,6 +145,9 @@ func (v *Viewer) run(done <-chan struct{}) error {
 		packetsInSample  int
 		packetsPerSample = v.config.PacketsPerSample
 
+		sampleIntervalUS = v.config.SampleInterval.Microseconds()
+		lastSampleTime   int64
+
 		err error
 	)
 
@@ -136,19 +155,57 @@ func (v *Viewer) run(done <-chan struct{}) error {
 		vp9FrameStats.SetOnFrameLost(v.onFrameLost)
 	}
 
+	publishSample := func() {
+		packetsInSample = 0
+		lastSampleTime = clientReadTime
+		vp9FrameStats.TakeSample(&vp9QualitySample)
+		vp9QualitySample.Nickname = trackNickname
+		if v.rtcpTracker != nil {
+			vp9QualitySample.RTCP = v.rtcpTracker.Snapshot()
+		}
+		select {
+		case v.input <- vp9QualitySample:
+			vp9FrameStats.EndSample()
+		default:
+			v.pub.IncrError(vp9_stats.ErrViewerInputChannelID)
+		}
+	}
+
 loop:
 	for {
-		n, _, err = v.track.Read(buf)
+		select {
+		case <-done:
+			err = nil
+			break loop
+		default:
+		}
+		if err = v.track.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+			break loop
+		}
+		var attributes interceptor.Attributes
+		n, attributes, err = v.track.Read(buf)
 		clientReadTime = time.Now().UnixMicro()
 
 		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
 			select {
 			case <-done:
+				err = nil
 				break loop
 			default:
-				v.pub.IncrError(vp9_stats.ErrViewerReadFromTrackID)
+			}
+			var timeout net.Error
+			if errors.As(err, &timeout) && timeout.Timeout() {
+				vp9FrameStats.Tick(clientReadTime)
+				if lastSampleTime != 0 && sampleIntervalUS > 0 && clientReadTime-lastSampleTime >= sampleIntervalUS {
+					publishSample()
+				}
 				continue
 			}
+			v.pub.IncrError(vp9_stats.ErrViewerReadFromTrackID)
+			break loop
 		}
 
 		raw = buf[:n]
@@ -163,6 +220,8 @@ loop:
 			v.pub.IncrError(vp9_stats.ErrViewerUnmarshalPacketID)
 			continue
 		}
+		gcc.ObserveNACKRepair(attributes, pkt.SSRC, pkt.SequenceNumber, uint32(v.track.RtxSSRC()))
+		vp9FrameStats.RecordPacketArrival(clientReadTime)
 
 		if seq != 0 && pkt.SequenceNumber != seq+1 {
 			v.pub.IncrError(vp9_stats.ErrViewerSeqNoJumpID)
@@ -171,11 +230,11 @@ loop:
 
 		seq = pkt.SequenceNumber
 
-		if int(pkt.PayloadType) != vp9RTPPayloadType {
-			continue
-		}
-		// Padding probes use RTP sequence numbers but contain no VP9 frame
-		if pkt.Padding && len(pkt.Payload) == 0 {
+		if int(pkt.PayloadType) != vp9RTPPayloadType || len(pkt.Payload) == 0 {
+			vp9FrameStats.Tick(clientReadTime)
+			if lastSampleTime != 0 && sampleIntervalUS > 0 && clientReadTime-lastSampleTime >= sampleIntervalUS {
+				publishSample()
+			}
 			continue
 		}
 
@@ -183,9 +242,12 @@ loop:
 			v.pub.IncrError(vp9_stats.ErrViewerParseVP9PayloadID)
 			continue
 		}
-
 		packetsInSample++
-		vp9FrameStats.AcceptPacket(clientReadTime, pkt.SequenceNumber, pkt.Timestamp, len(pkt.Payload), &vp9PayloadDesc)
+		if lastSampleTime == 0 {
+			lastSampleTime = clientReadTime
+		}
+
+		vp9FrameStats.AcceptPacket(clientReadTime, pkt.SequenceNumber, pkt.Timestamp, len(pkt.Payload), &vp9PayloadDesc, pkt.Marker)
 
 		// TODO: map[uint32]*vp9.IvfSegmenter to split by SSRC
 		if v.ivf != nil {
@@ -195,20 +257,9 @@ loop:
 			}
 		}
 
-		if packetsInSample == packetsPerSample {
-			packetsInSample = 0
-			vp9FrameStats.TakeSample(&vp9QualitySample)
-			vp9QualitySample.Nickname = trackNickname
-			if v.rtcpTracker != nil {
-				vp9QualitySample.RTCP = v.rtcpTracker.Snapshot()
-			}
-			select {
-			case v.input <- vp9QualitySample:
-				vp9FrameStats.EndSample()
-			default:
-				// TODO: adaptively lower the sampling rate due to detected consumer bottleneck
-				v.pub.IncrError(vp9_stats.ErrViewerInputChannelID)
-			}
+		intervalElapsed := sampleIntervalUS > 0 && clientReadTime-lastSampleTime >= sampleIntervalUS
+		if packetsInSample >= packetsPerSample || intervalElapsed {
+			publishSample()
 		}
 	}
 

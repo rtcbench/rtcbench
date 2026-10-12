@@ -21,8 +21,7 @@ rtc:
   use_external_ip: false
   node_ip: %s
   congestion_control:
-    stream_allocator:
-      min_channel_capacity: 10000000000
+    use_send_side_bwe: true
 keys:
   devkey: secret-secret-secret-secret-secret
 room:

@@ -15,21 +15,10 @@ import (
 const activeViewerWindow = 30 * time.Second
 
 type viewerState struct {
-	Nickname            string
-	SmoothBitrateBps    float32
-	SmoothFPS           float32
-	DecoderSmoothFPS    float32
-	DecoderBufferFPS    float32
-	EstimatedDecoderFPS int
-	FrameJitterUS       float64
-	FramesComplete      int64
-	FramesLost          int64
-	PLISent             int64
-	MaxRecvSID          uint8
-	MaxRecvTID          uint8
-	SampleCount         int64
-	LastSeenAt          time.Time
-	RTTMS               float64
+	Sample      vp9_stats.VideoQualitySample
+	SampleCount int64
+	LastSeenAt  time.Time
+	RTTMS       float64
 
 	index      int
 	dirty      bool
@@ -73,7 +62,7 @@ func (s *Server) RTTSubscriber() func(userID string, rtt time.Duration) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		for _, vs := range s.order {
-			if vs.Nickname != userID && !strings.HasPrefix(vs.Nickname, userID+"[") {
+			if vs.Sample.Nickname != userID && !strings.HasPrefix(vs.Sample.Nickname, userID+"[") {
 				continue
 			}
 			vs.RTTMS = float64(rtt.Microseconds()) / 1000
@@ -90,24 +79,14 @@ func (s *Server) observe(now time.Time, period vp9_stats.Period, sample vp9_stat
 	defer s.mu.Unlock()
 	vs, ok := s.viewers[sample.Nickname]
 	if !ok {
-		vs = &viewerState{Nickname: sample.Nickname, index: len(s.order)}
+		vs = &viewerState{index: len(s.order)}
 		s.viewers[sample.Nickname] = vs
 		s.order = append(s.order, vs)
 		if s.rec != nil {
 			s.rec.added = append(s.rec.added, vs)
 		}
 	}
-	vs.SmoothBitrateBps = sample.SmoothBitrate
-	vs.SmoothFPS = sample.SmoothFPS
-	vs.DecoderSmoothFPS = sample.DecoderSmoothFPS
-	vs.DecoderBufferFPS = sample.DecoderBufferFPS
-	vs.EstimatedDecoderFPS = sample.EstimatedDecoderFPS
-	vs.FrameJitterUS = sample.FrameJitterUS
-	vs.FramesComplete = sample.FramesComplete
-	vs.FramesLost = sample.FramesLost
-	vs.PLISent = sample.RTCP.PLISent
-	vs.MaxRecvSID = sample.SVC.MaxRecvSID
-	vs.MaxRecvTID = sample.SVC.MaxRecvTID
+	vs.Sample = sample
 	vs.SampleCount++
 	vs.LastSeenAt = now
 	s.errors = period.Errors
@@ -175,7 +154,15 @@ type viewerReport struct {
 	PLISent             int64   `json:"pli_sent"`
 	MaxRecvSID          uint8   `json:"max_recv_sid"`
 	MaxRecvTID          uint8   `json:"max_recv_tid"`
+	Bitrate1sBps        float32 `json:"bitrate_1s_bps"`
+	FPS1s               float32 `json:"fps_1s"`
+	IntervalStartUS     int64   `json:"interval_start_us"`
+	IntervalEndUS       int64   `json:"interval_end_us"`
+	FrameWidth          uint16  `json:"frame_width"`
+	FrameHeight         uint16  `json:"frame_height"`
+	FrameSID            uint8   `json:"frame_sid"`
 	SampleCount         int64   `json:"sample_count"`
+	SampleTimeUS        int64   `json:"sample_time_us"`
 	LastSeenAgoMs       int64   `json:"last_seen_ago_ms"`
 }
 
@@ -183,33 +170,41 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 
 	reports := make([]viewerReport, 0, len(s.viewers))
 	var totalBitrate float32
 	activeCount := 0
 
 	for _, vs := range s.order {
+		sample := vs.Sample
 		agoMs := now.Sub(vs.LastSeenAt).Milliseconds()
 		reports = append(reports, viewerReport{
-			Nickname:            vs.Nickname,
-			SmoothBitrateBps:    vs.SmoothBitrateBps,
-			SmoothFPS:           vs.SmoothFPS,
-			DecoderSmoothFPS:    vs.DecoderSmoothFPS,
-			DecoderBufferFPS:    vs.DecoderBufferFPS,
-			EstimatedDecoderFPS: vs.EstimatedDecoderFPS,
-			FrameJitterUS:       vs.FrameJitterUS,
-			FramesComplete:      vs.FramesComplete,
-			FramesLost:          vs.FramesLost,
-			PLISent:             vs.PLISent,
-			MaxRecvSID:          vs.MaxRecvSID,
-			MaxRecvTID:          vs.MaxRecvTID,
+			Nickname:            sample.Nickname,
+			SmoothBitrateBps:    sample.SmoothBitrate,
+			SmoothFPS:           sample.SmoothFPS,
+			DecoderSmoothFPS:    sample.DecoderSmoothFPS,
+			DecoderBufferFPS:    sample.DecoderBufferFPS,
+			EstimatedDecoderFPS: sample.EstimatedDecoderFPS,
+			FrameJitterUS:       sample.FrameJitterUS,
+			FramesComplete:      sample.FramesComplete,
+			FramesLost:          sample.FramesLost,
+			PLISent:             sample.RTCP.PLISent,
+			MaxRecvSID:          sample.SVC.MaxRecvSID,
+			MaxRecvTID:          sample.SVC.MaxRecvTID,
+			Bitrate1sBps:        sample.IntervalBitrate,
+			FPS1s:               sample.IntervalFPS,
+			IntervalStartUS:     sample.IntervalStartUS,
+			IntervalEndUS:       sample.IntervalEndUS,
+			FrameWidth:          sample.FrameWidth,
+			FrameHeight:         sample.FrameHeight,
+			FrameSID:            sample.FrameSID,
 			SampleCount:         vs.SampleCount,
+			SampleTimeUS:        vs.LastSeenAt.UnixMicro(),
 			LastSeenAgoMs:       agoMs,
 		})
 		if now.Sub(vs.LastSeenAt) <= activeViewerWindow {
 			activeCount++
-			totalBitrate += vs.SmoothBitrateBps
+			totalBitrate += sample.SmoothBitrate
 		}
 	}
 
@@ -227,6 +222,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Viewers:              reports,
 	}
 
+	s.mu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }

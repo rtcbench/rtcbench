@@ -1,4 +1,4 @@
-import { test, expect, uniqueName, select } from "./fixtures";
+import { test, expect, uniqueName, select, tabAction } from "./fixtures";
 import { readFile } from "node:fs/promises";
 
 test("config create, edit, reload and delete preserve list/detail tabs", async ({
@@ -204,4 +204,31 @@ test("plugin generator downloads a complete project through the proxy", async ({
   }
   await page.goto("plugins");
   await expect(page.getByRole("link", { name, exact: true })).toBeVisible();
+});
+
+test("refreshing one tab preserves other panes and confirms unsaved changes", async ({
+  page,
+}) => {
+  await page.goto("configs/new");
+  const tab = page.getByRole("tab", { name: "New config", exact: true });
+  await tabAction(tab, "Split right");
+  const draft = page.getByRole("textbox", { name: "Name", exact: true });
+  await draft.fill("unsaved-draft");
+  const before = await page.getByRole("tab").allTextContents();
+  await tabAction(tab, "Refresh tab");
+  const dialog = page.getByRole("alertdialog");
+  await dialog.getByRole("button", { name: "Keep tab", exact: true }).click();
+  await expect(draft).toHaveValue("unsaved-draft");
+  await tabAction(tab, "Refresh tab");
+  await dialog
+    .getByRole("button", { name: "Discard and refresh", exact: true })
+    .click();
+  await expect(draft).toBeEmpty();
+  await expect(page.getByRole("tab")).toHaveText(before);
+  await expect(page.getByRole("tabpanel")).toHaveCount(2);
+  await tabAction(
+    page.getByRole("tab", { name: "Runs", exact: true }),
+    "Refresh tab",
+  );
+  await expect(page.getByRole("tabpanel")).toHaveCount(2);
 });

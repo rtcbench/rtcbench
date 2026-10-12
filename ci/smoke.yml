@@ -13,6 +13,8 @@ spec:
       fileType: ivf
       videoCodec: vp9
       directory: /test-videos
+      svc:
+        ladder: $env:SVC_LADDER=
     joinPolicy:
       concurrency: 2
       alwaysRetryFailedJoins: true

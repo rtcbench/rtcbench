@@ -41,9 +41,17 @@ func TestSubscriberWritesJSONL(t *testing.T) {
 
 	sub := w.Subscriber()
 	sub(vp9_stats.Period{}, vp9_stats.VideoQualitySample{
-		Nickname:      "viewer-1",
-		SmoothBitrate: 3500000,
-		SmoothFPS:     25.0,
+		Nickname:        "viewer-1",
+		SmoothBitrate:   3500000,
+		SmoothFPS:       25.0,
+		IntervalBitrate: 1200000,
+		IntervalFPS:     12.5,
+		IntervalStartUS: 1700000000000000,
+		IntervalEndUS:   1700000001050000,
+		FrameWidth:      960,
+		FrameHeight:     540,
+		FrameSID:        1,
+
 	})
 	sub(vp9_stats.Period{}, vp9_stats.VideoQualitySample{
 		Nickname:      "viewer-2",
@@ -87,6 +95,17 @@ func TestSubscriberWritesJSONL(t *testing.T) {
 	}
 	if s1.FPS != 25.0 {
 		t.Errorf("expected fps=25, got %f", s1.FPS)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(lines[0]), &fields); err != nil {
+		t.Fatal(err)
+	}
+	exported := map[string]float64{"bitrate_1s_bps": 1200000, "fps_1s": 12.5, "interval_start_us": 1700000000000000, "interval_end_us": 1700000001050000, "frame_width": 960, "frame_height": 540, "frame_sid": 1}
+	for name, want := range exported {
+		var got float64
+		if err := json.Unmarshal(fields[name], &got); err != nil || got != want {
+			t.Errorf("%s = %v (%v), want %v", name, got, err, want)
+		}
 	}
 	if s1.Timestamp <= 0 {
 		t.Error("expected positive timestamp")

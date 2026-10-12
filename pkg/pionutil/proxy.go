@@ -65,7 +65,8 @@ func (p *impairmentProxy) registerProfile(clientIP string, profile *ImpairmentPr
 	}
 
 	p.profilesMu.Lock()
-	p.profiles[clientIP] = profile
+	copy := *profile
+	p.profiles[clientIP] = &copy
 	p.profilesMu.Unlock()
 }
 
@@ -174,12 +175,18 @@ func (f *proxyPortForwarder) endpointFor(vnetClientAddr net.Addr) (*proxyEndpoin
 	if err != nil {
 		return nil, fmt.Errorf("dial %s:%d: %w", f.serverIP.String(), f.port, err)
 	}
+	f.proxy.profilesMu.RLock()
+	defer f.proxy.profilesMu.RUnlock()
+	var profile *ImpairmentProfile
+	if addr, ok := vnetClientAddr.(*net.UDPAddr); ok {
+		profile = f.proxy.profiles[addr.IP.String()]
+	}
 
 	endpoint := newProxyEndpoint(
 		f.vnetSocket,
 		cloneUDPAddr(vnetClientAddr),
 		realSocket,
-		f.proxy.profileForAddr(vnetClientAddr),
+		profile,
 		func(err error) { f.recordErr(err) },
 	)
 

@@ -49,11 +49,18 @@ spec:
 `;
     let id: string | undefined;
     try {
-      expect(
-        (
-          await request.post("api/v1/configs", { data: { name, yaml: config } })
-        ).ok(),
-      ).toBe(true);
+      await page.goto("configs");
+      await page
+        .getByRole("button", { name: "New config", exact: true })
+        .click();
+      await page.getByRole("textbox", { name: "Name", exact: true }).fill(name);
+      await page
+        .getByRole("textbox", { name: "YAML", exact: true })
+        .fill(config);
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(
+        page.getByRole("button", { name: "Edit", exact: true }),
+      ).toBeVisible();
       await page.goto("runs");
       await page.getByRole("button", { name: "New run", exact: true }).click();
       await page.getByRole("textbox", { name: "Name", exact: true }).fill(name);

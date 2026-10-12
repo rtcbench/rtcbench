@@ -354,6 +354,7 @@ func (s *Server) execute(ctx context.Context, rn *run, sess *session) {
 			runErr = err
 		}
 		fatal := errors.Is(err, core.ErrUnknownPlugin) ||
+			errors.Is(err, core.ErrPluginSetup) ||
 			errors.Is(err, core.ErrUnknownScenario) ||
 			errors.Is(err, core.ErrUserExists)
 		if !fatal {

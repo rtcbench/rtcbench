@@ -5,3 +5,4 @@ dockerfile: ../../docker/livekit/Dockerfile
 build_context:
   - Dockerfile
   - livekit.yaml
+  - feedback-dedup.patch

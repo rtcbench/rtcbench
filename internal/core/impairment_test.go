@@ -29,6 +29,8 @@ func TestImpairmentConfigValidation(t *testing.T) {
 				Profiles: map[string]*YAMLImpairmentProfile{
 					"test": {
 						BandwidthKbps: intPtr(1000),
+						BurstBytes:    intPtr(16000),
+						QueueLatency:  strPtr("50ms"),
 						Latency:       strPtr("50ms"),
 						LossPercent:   intPtr(5),
 						Seed:          int64Ptr(42),
@@ -199,6 +201,29 @@ func TestNetworkConfigAllowsImpairmentWithoutServerPort(t *testing.T) {
 
 	if err := cfg.validate(); err != nil {
 		t.Fatalf("validate() error = %v", err)
+	}
+}
+
+func TestImpairmentTokenBucketConfig(t *testing.T) {
+	profile := &YAMLImpairmentProfile{BandwidthKbps: intPtr(2000), BurstBytes: intPtr(16000), QueueLatency: strPtr("25ms")}
+	cfg := &YAMLImpairmentConfig{Profiles: map[string]*YAMLImpairmentProfile{"cap": profile}, Default: "cap"}
+	if errs := validateImpairment(cfg); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	converted := mustConvertImpairment(cfg).Profiles["cap"]
+	if converted.BandwidthBps != 2_000_000 || converted.BurstBytes != 16000 || converted.QueueLatency != 25*time.Millisecond {
+		t.Fatalf("converted bucket = %+v", converted)
+	}
+	for _, latency := range []string{"-1ms", "invalid"} {
+		profile.QueueLatency = strPtr(latency)
+		if errs := validateImpairment(cfg); len(errs) == 0 {
+			t.Fatalf("accepted queue latency %q", latency)
+		}
+	}
+	profile.QueueLatency = nil
+	profile.BurstBytes = intPtr(-1)
+	if errs := validateImpairment(cfg); len(errs) == 0 {
+		t.Fatal("accepted negative burst")
 	}
 }
 
