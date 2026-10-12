@@ -43,7 +43,7 @@ func TestSetupRoomPublisherLimit(t *testing.T) {
 			if err == nil || strings.Contains(err.Error(), "maxPublishers") == valid {
 				t.Fatalf("limit %v: %v", value, err)
 			}
-			want := 15
+			want := 4096
 			if valid && value != nil {
 				want = 30
 			}
