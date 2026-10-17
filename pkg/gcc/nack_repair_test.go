@@ -89,6 +89,28 @@ func TestNACKRepairExpiresBoundsAndKeepsConnectionsSeparate(t *testing.T) {
 	}
 }
 
+func TestNACKRepairEvictsOldestSequenceWhenTimestampsMatch(t *testing.T) {
+	instance, _ := (NACKRepairFactory{}).NewInterceptor("equal-timestamps")
+	r := instance.(*nackRepairInterceptor)
+	defer r.Close()
+	now := time.Now()
+	const first uint16 = 65000
+	stream := &repairedStream{packets: make(map[uint16]time.Time), swept: now, seen: true}
+	for offset := uint16(0); offset < 1024; offset++ {
+		stream.latest = first + offset
+		stream.packets[stream.latest] = now
+	}
+	r.streams[55] = stream
+	attrs := interceptor.Attributes{nackRepairAttribute: r, webrtc.AttributeRtxSsrc: uint32(99)}
+	ObserveNACKRepair(attrs, 55, stream.latest+1, 99)
+	if _, exists := stream.packets[first]; exists {
+		t.Fatal("oldest sequence retained when repair timestamps are equal")
+	}
+	if len(stream.packets) != 1024 {
+		t.Fatalf("repair history size = %d, want 1024", len(stream.packets))
+	}
+}
+
 func TestTWCCRepairFeedbackUsesAssociatedMediaSSRC(t *testing.T) {
 	instance, _ := (NACKRepairFactory{}).NewInterceptor("feedback")
 	r := instance.(*nackRepairInterceptor)
