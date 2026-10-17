@@ -3,6 +3,8 @@ import { test, expect } from "./fixtures";
 test("large live results paginate, sort and shrink without rendering every stream", async ({
   page,
 }) => {
+  await page.clock.install();
+  await page.clock.pauseAt(new Date());
   let viewers = Array.from({ length: 26_100 }, (_, index) => ({
     nickname: `viewer-${String(index).padStart(5, "0")}`,
     smooth_bitrate_bps: 500_000,
@@ -50,17 +52,19 @@ test("large live results paginate, sort and shrink without rendering every strea
   );
   await page.goto("run/00000000-0000-4000-8000-000000000001");
   const table = page.getByRole("table", { name: "Viewers", exact: true });
-  const pager = page.getByRole("navigation", { name: "Viewers pagination" });
+  const section = page.locator("section").filter({ has: table });
+  const pager = section.getByText(/^[0-9]+ to [0-9]+ of [0-9]+$/);
   await expect(table.getByRole("row")).toHaveCount(101);
   await expect(pager).toContainText("1 to 100 of 26100");
-  await pager.getByRole("button", { name: "Next" }).click();
+  await section.getByRole("button", { name: "Next page", exact: true }).click();
   await expect(pager).toContainText("101 to 200 of 26100");
   await expect(table.getByRole("row").nth(1)).toContainText("viewer-00100");
   await table.getByRole("button", { name: "Viewer", exact: true }).click();
   await expect(pager).toContainText("1 to 100 of 26100");
   await expect(table.getByRole("row").nth(1)).toContainText("viewer-26099");
-  await pager.getByRole("button", { name: "Next" }).click();
+  await section.getByRole("button", { name: "Next page", exact: true }).click();
   viewers = viewers.slice(0, 4);
+  await page.clock.runFor(1500);
   await expect(table.getByRole("row")).toHaveCount(5);
   await expect(pager).toHaveCount(0);
   await expect(table.getByRole("row").nth(1)).toContainText("viewer-00003");
@@ -91,13 +95,13 @@ test("slow polls finish before another request starts and stop when the tab clos
     ],
   });
   await expect(
-    page.getByRole("button", { name: "Slow response", exact: true }),
+    page.getByRole("row", { name: "Slow response", exact: true }),
   ).toBeVisible();
   await page.clock.runFor(2000);
   await expect.poll(() => pending.length).toBe(2);
   await pending[1]!.fulfill({ json: [] });
   await expect(
-    page.getByRole("button", { name: "Slow response", exact: true }),
+    page.getByRole("row", { name: "Slow response", exact: true }),
   ).toHaveCount(0);
   await page.getByRole("button", { name: "Close Runs", exact: true }).click();
   await page.clock.runFor(6000);
