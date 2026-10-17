@@ -10,6 +10,7 @@ import {
   ActionMenu,
   Button,
   DiscardDialog,
+  ConfirmDialog,
   OptionMenu,
   type MenuOption,
 } from "@labpane/ui";
@@ -141,9 +142,7 @@ export function RTCBench({
   const terminalTheme = useTerminalTheme();
   const [terminalOpened, setTerminalOpened] = useState(false);
   const refresh = useRef(new Map<string, () => void>());
-  const [disconnected, setDisconnected] = useState<ReadonlySet<string>>(
-    new Set(),
-  );
+  const pageRefresh = useRef(new Map<string, () => void>());
   const [tabs, setTabs] = useState(() =>
     visitTab(restoreTabs(readSaved(storageKey), welcome), route),
   );
@@ -247,7 +246,7 @@ export function RTCBench({
               ...tab,
               label: tabTitle(tab),
               icon: <Icon aria-hidden="true" className="labui:size-4" />,
-              actions: tab.id === "terminal" && disconnected.has(tab.key) && (
+              actions: tab.id === "terminal" && (
                 <Button
                   variant="ghost"
                   size="icon-xs"
@@ -301,35 +300,52 @@ export function RTCBench({
               }
             />
           )}
-          menu={(target, actions, restoreFocus, key) => (
-            <ActionMenu
-              actions={
-                visibleTabs.find((tab) => tab.key === key)?.id === "terminal"
-                  ? [
-                      ...actions,
-                      null,
-                      {
-                        label: "Theme",
-                        items: terminalThemeNames.map((name) => ({
-                          label: name[0]!.toUpperCase() + name.slice(1),
-                          checked: name === terminalTheme,
-                          onSelect: () => setTerminalTheme(name),
-                        })),
-                      },
-                    ]
-                  : actions
-              }
-              onCloseAutoFocus={
-                restoreFocus &&
-                ((event) => {
-                  event.preventDefault();
-                  restoreFocus();
-                })
-              }
-            >
-              {target}
-            </ActionMenu>
-          )}
+          menu={(target, actions, restoreFocus, key) => {
+            const tab = visibleTabs.find((tab) => tab.key === key);
+            const items =
+              tab && tab.id !== "welcome"
+                ? [
+                    {
+                      label: "Refresh tab",
+                      onSelect: () =>
+                        (
+                          refresh.current.get(tab.key) ??
+                          pageRefresh.current.get(tab.key)
+                        )?.(),
+                    },
+                    ...actions,
+                  ]
+                : actions;
+            return (
+              <ActionMenu
+                actions={
+                  tab?.id === "terminal"
+                    ? [
+                        ...items,
+                        null,
+                        {
+                          label: "Theme",
+                          items: terminalThemeNames.map((name) => ({
+                            label: name[0]!.toUpperCase() + name.slice(1),
+                            checked: name === terminalTheme,
+                            onSelect: () => setTerminalTheme(name),
+                          })),
+                        },
+                      ]
+                    : items
+                }
+                onCloseAutoFocus={
+                  restoreFocus &&
+                  ((event) => {
+                    event.preventDefault();
+                    restoreFocus();
+                  })
+                }
+              >
+                {target}
+              </ActionMenu>
+            );
+          }}
           confirmClose={(tab) =>
             new Promise<boolean>((resolve) =>
               setDiscard({ label: tab.label, resolve }),
@@ -350,12 +366,6 @@ export function RTCBench({
             return copy.key;
           }}
           onClose={(key, neighbor) => {
-            setDisconnected((previous) => {
-              if (!previous.has(key)) return previous;
-              const next = new Set(previous);
-              next.delete(key);
-              return next;
-            });
             const next: WorkspaceTab[] = visibleTabs.filter(
               (tab) => tab.key !== key,
             );
@@ -390,20 +400,17 @@ export function RTCBench({
               <TabPage
                 {...settings}
                 path={tab.path}
+                label={tabTitle(tab)}
+                registerRefresh={(handler) => {
+                  if (handler) pageRefresh.current.set(tab.key, handler);
+                  else pageRefresh.current.delete(tab.key);
+                }}
                 navigate={(path) => go(path, tab.key)}
                 tab={{
                   selected: active?.key === tab.key,
-                  refresh: (handler, needed = false) => {
-                    if (handler) {
-                      refresh.current.set(tab.key, handler);
-                      setDisconnected((previous) => {
-                        if (previous.has(tab.key) === needed) return previous;
-                        const next = new Set(previous);
-                        if (needed) next.add(tab.key);
-                        else next.delete(tab.key);
-                        return next;
-                      });
-                    } else refresh.current.delete(tab.key);
+                  refresh: (handler) => {
+                    if (handler) refresh.current.set(tab.key, handler);
+                    else refresh.current.delete(tab.key);
                   },
                   open: (path) => {
                     open(path, tab.key);
@@ -465,19 +472,43 @@ function EmptyPane({ open }: { open: () => void }) {
 
 function TabPage({
   path,
+  label,
+  registerRefresh,
   tab,
   ...settings
 }: PageOptions & {
   path: string;
+  label: string;
+  registerRefresh: (handler?: () => void) => void;
   tab: NonNullable<React.ContextType<typeof PageTab>>;
 }) {
   const [dirty, setDirty] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const [confirmRefresh, setConfirmRefresh] = useState(false);
   useUnsavedChanges(dirty);
+  function reload() {
+    setDirty(false);
+    setRevision((previous) => previous + 1);
+  }
+  useEffect(() => {
+    registerRefresh(() => (dirty ? setConfirmRefresh(true) : reload()));
+    return () => registerRefresh();
+  }, [dirty, registerRefresh]);
   return (
     <PageTab.Provider value={tab}>
-      <PageScope {...settings} onDirtyChange={setDirty}>
+      <PageScope key={revision} {...settings} onDirtyChange={setDirty}>
         <RoutePage path={path} />
       </PageScope>
+      <ConfirmDialog
+        open={confirmRefresh}
+        onOpenChange={setConfirmRefresh}
+        title="Refresh tab"
+        name={label}
+        description="Refreshing this tab discards its unsaved changes."
+        cancelLabel="Keep tab"
+        confirmLabel="Discard and refresh"
+        onConfirm={reload}
+      />
     </PageTab.Provider>
   );
 }

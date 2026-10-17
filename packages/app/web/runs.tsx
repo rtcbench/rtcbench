@@ -347,6 +347,7 @@ export function RunsPage() {
       ) : (
         <Table
           label="Runs"
+          pageSize={100}
           empty="No runs"
           rows={runs ?? []}
           loading={!runs}

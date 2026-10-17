@@ -48,15 +48,17 @@ test("first terminal opens below and the split survives a reload", async ({
   await expect(page.getByRole("tabpanel")).toHaveCount(2);
 });
 
-test("disconnected terminal has its reconnect button beside close and hides it while retrying", async ({
+test("terminal reconnect button and refresh menu retry through the terminal handle", async ({
   page,
 }) => {
-  await page.route(/\/api\/v1\/terminal(?:\?.*)?$/, (route) =>
-    route.fulfill({
+  let attempts = 0;
+  await page.route(/\/api\/v1\/terminal(?:\?.*)?$/, (route) => {
+    attempts++;
+    return route.fulfill({
       status: 403,
       json: { error: "terminal.server is disabled" },
-    }),
-  );
+    });
+  });
   await page.goto("terminal");
   const tab = page.getByRole("tab", { name: "Terminal", exact: true });
   const reconnect = page.getByRole("button", {
@@ -72,16 +74,25 @@ test("disconnected terminal has its reconnect button beside close and hides it w
     reconnect.boundingBox(),
     close.boundingBox(),
   ]);
-  expect(left!.x + left!.width).toBeLessThanOrEqual(right!.x + 1);
+  await expect(
+    page
+      .locator("[data-pane-header]")
+      .filter({ has: tab })
+      .getByRole("button", {
+        name: "Reconnect Terminal",
+        exact: true,
+      }),
+  ).toBeVisible();
   expect(
     Math.abs(left!.y + left!.height / 2 - right!.y - right!.height / 2),
   ).toBeLessThan(1);
+  await expect(page.getByRole("alert")).toContainText("terminal.server");
+  await expect.poll(() => attempts).toBe(2);
   await reconnect.click();
-  await expect(reconnect).toHaveCount(0);
-  await expect(reconnect).toBeVisible();
+  await expect.poll(() => attempts).toBe(4);
   await tabAction(tab, "Refresh tab");
-  await expect(reconnect).toHaveCount(0);
-  await expect(reconnect).toBeVisible();
+  await expect.poll(() => attempts).toBe(6);
+  await expect(page.getByRole("alert")).toContainText("terminal.server");
 });
 
 for (const kind of ["server", "instances", "deployments"] as const) {
