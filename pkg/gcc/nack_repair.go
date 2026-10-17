@@ -70,7 +70,8 @@ func ObserveNACKRepair(attrs interceptor.Attributes, ssrc uint32, sequence uint1
 		var oldest uint16
 		var oldestTime time.Time
 		for seq, repaired := range stream.packets {
-			if oldestTime.IsZero() || repaired.Before(oldestTime) {
+			if oldestTime.IsZero() || repaired.Before(oldestTime) ||
+				(repaired.Equal(oldestTime) && uint16(stream.latest-seq) > uint16(stream.latest-oldest)) {
 				oldest, oldestTime = seq, repaired
 			}
 		}
