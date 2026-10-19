@@ -980,41 +980,52 @@ func TestPacketJitter_SkipsOutOfOrder(t *testing.T) {
 }
 
 func BenchmarkAcceptPacket(b *testing.B) {
-	benchmarks := []struct {
-		name       string
-		bufferSize int
-	}{
-		{"bufferSize=128", 128},
-		{"bufferSize=768", DefaultStatsBufferSize},
-		{"bufferSize=4096", 4096},
-	}
-	testPackets := createTestPackets1080p25fps(60)
-	for _, bm := range benchmarks {
-		b.Run(bm.name, func(b *testing.B) {
-			stats := NewFrameStatistics(bm.bufferSize)
-			pd := &testPackets[0].payloadDesc
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				pkt := &testPackets[i%len(testPackets)]
-				stats.AcceptPacket(pkt.clientReadTime, pkt.seqNo, pkt.rtpTimestamp, pkt.nBytes, pd, pd.E != 0)
-			}
+	for _, bufferSize := range []int{128, DefaultStatsBufferSize, 4096} {
+		b.Run(fmt.Sprintf("bufferSize=%d", bufferSize), func(b *testing.B) {
+			benchmarkPacketStream(b, bufferSize, false)
 		})
 	}
 }
 
 func BenchmarkAcceptPacket_WithLoss(b *testing.B) {
-	testPackets := createTestPackets1080p25fps(60)
-	stats := NewFrameStatistics(DefaultStatsBufferSize)
-	pd := &testPackets[0].payloadDesc
+	benchmarkPacketStream(b, DefaultStatsBufferSize, true)
+}
 
+func benchmarkPacketStream(b *testing.B, bufferSize int, withLoss bool) {
+	const packetsPerFrame = 14
+	stats := NewFrameStatistics(bufferSize)
+	stats.SetOnFrameLost(func(int64) {})
+	var index uint64
+	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		// skip every 50th packet to simulate loss
-		if i%50 == 0 {
-			continue
+		frame, slot := index/packetsPerFrame, index%packetsPerFrame
+		if withLoss && frame%5 == 3 && slot == 7 {
+			index++
+			slot++
 		}
-		pkt := &testPackets[i%len(testPackets)]
-		stats.AcceptPacket(pkt.clientReadTime, pkt.seqNo, pkt.rtpTimestamp, pkt.nBytes, pd, pd.E != 0)
+		desc := vp9.PayloadDescriptor{
+			L:         1,
+			TL0PicIdx: uint8(frame),
+		}
+		if slot == 0 {
+			desc.B = 1
+		}
+		if slot == packetsPerFrame-1 {
+			desc.E = 1
+		}
+		if frame%60 != 0 {
+			desc.P = 1
+		}
+		arrival := int64(1_000_000 + frame*33_333 + slot*100)
+		sequence := uint16(frame*packetsPerFrame + slot)
+		timestamp := uint32(90_000 + frame*3_000)
+		stats.AcceptPacket(arrival, sequence, timestamp, 1200, &desc, desc.E != 0)
+		index++
+	}
+	b.StopTimer()
+	if !withLoss && stats.framesComplete != int64(index/packetsPerFrame) {
+		b.Fatalf("completed %d frames, want %d", stats.framesComplete, index/packetsPerFrame)
 	}
 }
 

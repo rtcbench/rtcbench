@@ -38,7 +38,7 @@ type pendingLayer struct {
 	interLayer bool
 	numRefs    uint8
 	refs       [3]uint8
-	received   map[uint16]struct{}
+	received   sequenceSet
 }
 
 type pendingPicture struct {
@@ -445,17 +445,20 @@ func (stats *FrameStatistics) requestKeyframe(nowUS int64) {
 	if stats.framesComplete == 0 {
 		keyframeWait = 200_000
 	}
+	if nowUS-stats.lastDecodable < keyframeWait && (stats.framesComplete != 0 || !stats.hasAssembledNonKey) {
+		return
+	}
+	if stats.hasKeyframeRequest && nowUS-stats.lastKeyframeRequest < 200_000 {
+		return
+	}
 	for _, picture := range stats.pending {
 		if picture.key && nowUS-picture.lastArrival < keyframeWait {
 			return
 		}
 	}
-	if (nowUS-stats.lastDecodable >= keyframeWait || (stats.framesComplete == 0 && stats.hasAssembledNonKey)) &&
-		(!stats.hasKeyframeRequest || nowUS-stats.lastKeyframeRequest >= 200_000) {
-		stats.lastKeyframeRequest = nowUS
-		stats.hasKeyframeRequest = true
-		stats.onFrameLost(nowUS * 1000)
-	}
+	stats.lastKeyframeRequest = nowUS
+	stats.hasKeyframeRequest = true
+	stats.onFrameLost(nowUS * 1000)
 }
 
 func (stats *FrameStatistics) updateLayerResolutions(payloadDesc *vp9.PayloadDescriptor) {
@@ -572,13 +575,9 @@ func (stats *FrameStatistics) trackPicture(clientReadTime int64, seqNo uint16, r
 		picture.maxSID = desc.SID
 	}
 	layer := &picture.layers[desc.SID]
-	if layer.received == nil {
-		layer.received = make(map[uint16]struct{})
-	}
-	if _, exists := layer.received[seqNo]; exists {
+	if !layer.received.add(seqNo) {
 		return
 	}
-	layer.received[seqNo] = struct{}{}
 	if desc.B != 0 {
 		layer.beginSeq = seqNo
 		layer.hasBegin = true
@@ -599,7 +598,7 @@ func (picture *pendingPicture) decodableSID() int {
 	sid := -1
 	for i := 0; i <= int(picture.maxSID); i++ {
 		layer := &picture.layers[i]
-		if !layer.hasBegin || !layer.hasEnd || len(layer.received) != int(uint16(layer.endSeq-layer.beginSeq))+1 {
+		if !layer.hasBegin || !layer.hasEnd || layer.received.len() != int(uint16(layer.endSeq-layer.beginSeq))+1 {
 			break
 		}
 		if i > 0 && layer.beginSeq != picture.layers[i-1].endSeq+1 {
@@ -720,7 +719,8 @@ func (stats *FrameStatistics) finalizePictures(now int64, incomingTimestamp *uin
 		stats.finalizedTimestamp, stats.hasFinalizedPicture = picture.rtpTimestamp, true
 		stats.nextSeq = picture.lastSeq + 1
 		delete(stats.pending, picture.rtpTimestamp)
-		stats.pendingOrder = stats.pendingOrder[1:]
+		copy(stats.pendingOrder, stats.pendingOrder[1:])
+		stats.pendingOrder = stats.pendingOrder[:len(stats.pendingOrder)-1]
 	}
 }
 
