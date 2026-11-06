@@ -1,39 +1,66 @@
 import { chromium } from "playwright";
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { CDPSession } from "playwright";
 
 const base = process.env.RTCBENCH_URL ?? "http://127.0.0.1:18726/";
 const config = process.env.DEMO_CONFIG ?? "livekit-demo";
 const name = process.env.DEMO_RUN ?? config;
 const dir = process.env.DEMO_DIR ?? "demo-video";
 const seconds = Number(process.env.DEMO_SECONDS ?? 15);
-const size = { width: 1440, height: 900 };
+const scale = Number(process.env.DEMO_SCALE ?? 1.5);
+const quality = Number(process.env.DEMO_QUALITY ?? 95);
+const at = (key: string, fallback: number) =>
+  Math.min(seconds, Number(process.env[key] ?? fallback)) * 1000;
+const size = {
+  width: Number(process.env.DEMO_WIDTH ?? 2560),
+  height: Number(process.env.DEMO_HEIGHT ?? 1440),
+};
 
 await mkdir(dir, { recursive: true });
 const browser = await chromium.launch();
-const context = await browser.newContext({
-  viewport: size,
-  colorScheme: "dark",
-  recordVideo: { dir, size },
-});
+const context = await browser.newContext({ viewport: size });
 const page = await context.newPage();
+const frames = join(dir, "frames");
+await mkdir(frames, { recursive: true });
+const timeline: { file: string; at: number }[] = [];
+const writes: Promise<void>[] = [];
+const screencast: CDPSession = await context.newCDPSession(page);
+screencast.on("Page.screencastFrame", ({ data, metadata, sessionId }) => {
+  const file = join(frames, `${String(timeline.length).padStart(6, "0")}.jpg`);
+  timeline.push({ file, at: metadata.timestamp ?? Date.now() / 1000 });
+  writes.push(writeFile(file, Buffer.from(data, "base64")));
+  void screencast.send("Page.screencastFrameAck", { sessionId });
+});
+await screencast.send("Page.startScreencast", {
+  format: "jpeg",
+  quality,
+  maxWidth: size.width,
+  maxHeight: size.height,
+  everyNthFrame: 1,
+});
 const started = Date.now();
+const marks: Record<string, unknown> = {};
+const mark = (key: string, value: unknown = (Date.now() - started) / 1000) =>
+  (marks[key] = value);
 const until = (ms: number) =>
   page.waitForTimeout(Math.max(0, started + ms - Date.now()));
 
 await page.goto(base + "runs");
+await page.addStyleTag({ content: `html { zoom: ${scale}; }` });
 const newRun = page.getByRole("button", { name: "New run", exact: true });
 await newRun.waitFor();
 await until(700);
 await newRun.click();
 await page
   .getByRole("textbox", { name: "Name", exact: true })
-  .pressSequentially(name, { delay: 45 });
+  .pressSequentially(name, { delay: 40 });
 await page.getByRole("combobox", { name: "Config", exact: true }).click();
 await until(2800);
 await page.getByRole("option", { name: config, exact: true }).click();
 await until(3600);
 await page.getByRole("button", { name: "Start", exact: true }).click();
+mark("start");
 await page.getByRole("heading", { name, exact: true }).waitFor();
 const id = page.url().match(/run\/([^/?#]+)/)?.[1];
 
@@ -41,31 +68,56 @@ const plot = page
   .locator('[data-slot="timeline-chart"] [role="slider"]')
   .first();
 await plot.waitFor();
-await until(8500);
+await until(at("DEMO_FOCUS", 20));
+mark("focus");
+await page
+  .getByRole("heading", { name: /^Timeline/ })
+  .evaluate((heading) =>
+    heading.scrollIntoView({ behavior: "smooth", block: "start" }),
+  );
+await until(at("DEMO_SWEEP", 24));
+mark("sweep");
 const box = await plot.boundingBox();
 if (box) {
-  const steps = 48;
+  const steps = 160;
   for (let i = 0; i <= steps; i++) {
     await page.mouse.move(
       box.x + (box.width * i) / steps,
       box.y + box.height / 2,
     );
-    await page.waitForTimeout(45);
+    await page.waitForTimeout(40);
   }
 }
-await until(11600);
+mark("sweepEnd");
+await until(at("DEMO_SCROLL", 32));
+mark("scroll");
 await page
   .getByRole("heading", { name: /^Viewers/ })
   .evaluate((heading) =>
     heading.scrollIntoView({ behavior: "smooth", block: "start" }),
   );
+if (Number(process.env.DEMO_RUNS ?? 41) < seconds) {
+  await until(at("DEMO_RUNS", 41));
+  mark("runs");
+  await page.getByRole("tab", { name: "Runs" }).click();
+  const row = page.getByRole("row").filter({ hasText: name });
+  const sparks = row.locator("svg");
+  await sparks.first().waitFor();
+  mark("sparklines", [
+    await sparks.first().boundingBox(),
+    await sparks.last().boundingBox(),
+  ]);
+}
 await until(seconds * 1000);
+mark("end");
 
-const video = page.video()!;
+await screencast.send("Page.stopScreencast");
+await Promise.all(writes);
 await context.close();
-const target = join(dir, "charts-demo.webm");
-await video.saveAs(target);
-await video.delete();
 await browser.close();
 if (id) await fetch(`${base}api/v1/runs/${id}/stop`, { method: "POST" });
-console.log(target);
+await writeFile(
+  join(dir, "frames.json"),
+  JSON.stringify({ size, marks, frames: timeline }),
+);
+console.log(`${timeline.length} frames in ${frames}`);
