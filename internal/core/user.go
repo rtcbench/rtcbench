@@ -59,6 +59,7 @@ type User struct {
 	client        *Client
 	id            string
 	role          UserRole
+	impairment    *ImpairmentProfile
 	defaultPlugin string
 	connections   map[connectionKey]*connection
 	log           interface {
@@ -190,8 +191,9 @@ func (u *User) JoinRoom(ctx context.Context, req *JoinRequest) error {
 	}
 
 	dp, err := newParticipant(ctx, plugin, &UserConfig{
-		UserID: u.id,
-		Role:   u.role,
+		UserID:            u.id,
+		Role:              u.role,
+		ImpairmentProfile: u.impairment,
 	})
 	if err != nil {
 		u.recordResult("join", startedAt, err)

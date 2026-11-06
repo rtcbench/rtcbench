@@ -1,9 +1,11 @@
 package core
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	"github.com/rtcbench/rtcbench/pkg/log"
 	"github.com/rtcbench/rtcbench/pkg/vp9_stats"
 )
 
@@ -611,5 +613,29 @@ func TestImpairmentScheduleValidationAndConversion(t *testing.T) {
 		if errs := validateImpairment(cfg); len(errs) == 0 {
 			t.Fatalf("accepted step %+v", bad)
 		}
+	}
+}
+
+func TestCreateUserCarriesImpairmentProfileToJoins(t *testing.T) {
+	cfg := &Config{}
+	cfg.Spec.Network.Impairment = &ImpairmentConfig{
+		Profiles:    map[string]*ImpairmentProfile{"clean": {Name: "clean"}, "uplink": {Name: "uplink", BandwidthBps: 500_000}},
+		Assignments: []ImpairmentAssignment{{Match: AssignmentSelector{Role: "sender"}, Profile: "uplink"}},
+		Default:     "clean",
+	}
+	c := NewClient(cfg, log.NewRegistry(nil, nil))
+	sender, err := c.CreateUser(context.Background(), &UserConfig{UserID: "sender-1", Role: Sender})
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewer, err := c.CreateUser(context.Background(), &UserConfig{UserID: "viewer-1", Role: Viewer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sender.impairment == nil || sender.impairment.Name != "uplink" {
+		t.Fatalf("sender impairment = %+v", sender.impairment)
+	}
+	if viewer.impairment == nil || viewer.impairment.Name != "clean" {
+		t.Fatalf("viewer impairment = %+v", viewer.impairment)
 	}
 }

@@ -293,6 +293,7 @@ func (c *Client) CreateUser(_ context.Context, cfg *UserConfig) (*User, error) {
 		client:        c,
 		id:            cfg.UserID,
 		role:          cfg.Role,
+		impairment:    cfg.ImpairmentProfile,
 		connections:   make(map[connectionKey]*connection),
 		log:           c.env.logRegistry.NewLogger("general", "["+cfg.UserID+"]"),
 		defaultPlugin: c.env.config.Spec.Plugin,
