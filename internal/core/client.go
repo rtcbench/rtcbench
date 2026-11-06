@@ -176,6 +176,8 @@ type Client struct {
 	impairmentOnce   sync.Once
 	impairmentErr    error
 	impairmentRouter *pionutil.ImpairmentRouter
+	impairmentDone   chan struct{}
+	impairmentStop   sync.Once
 	nextUserIndex    int64
 }
 
@@ -333,8 +335,48 @@ func (c *Client) ensureImpairmentRouter() error {
 			return
 		}
 		c.impairmentRouter = router
+		if steps := c.env.config.Spec.Network.Impairment.Schedule; len(steps) > 0 {
+			c.impairmentDone = make(chan struct{})
+			go c.runImpairmentSchedule(router, steps, time.Now())
+		}
 	})
 	return c.impairmentErr
+}
+
+func (c *Client) runImpairmentSchedule(router *pionutil.ImpairmentRouter, steps []ImpairmentStep, start time.Time) {
+	for _, step := range steps {
+		timer := time.NewTimer(time.Until(start.Add(step.After)))
+		select {
+		case <-c.impairmentDone:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		c.mu.Lock()
+		profile := c.env.config.Spec.Network.Impairment.Profiles[step.Profile]
+		step.apply(profile)
+		updated := pionImpairmentProfile(profile)
+		c.mu.Unlock()
+		if err := router.UpdateProfile(step.Profile, updated); err != nil {
+			c.log.Errorf("impairment schedule at %s: %v", step.After, err)
+			continue
+		}
+		c.log.Infof("impairment schedule at %s: profile=%s bandwidth=%d bps latency=%s jitter=%s loss=%d%%",
+			step.After, step.Profile, updated.BandwidthBps, updated.BaseLatency, updated.JitterStddev, updated.LossPercent)
+	}
+}
+
+func pionImpairmentProfile(p *ImpairmentProfile) *pionutil.ImpairmentProfile {
+	return &pionutil.ImpairmentProfile{
+		Name:         p.Name,
+		BandwidthBps: p.BandwidthBps,
+		BurstBytes:   p.BurstBytes,
+		QueueLatency: p.QueueLatency,
+		BaseLatency:  p.BaseLatency,
+		JitterStddev: p.JitterStddev,
+		LossPercent:  p.LossPercent,
+		Seed:         p.Seed,
+	}
 }
 
 func resolveImpairmentProfile(cfg *ImpairmentConfig, uc *UserConfig, index int64) *ImpairmentProfile {
@@ -444,6 +486,9 @@ func (c *Client) ShutdownAll(ctx context.Context) error {
 		}
 	}
 
+	if c.impairmentDone != nil {
+		c.impairmentStop.Do(func() { close(c.impairmentDone) })
+	}
 	if c.impairmentRouter != nil {
 		if err := c.impairmentRouter.Stop(); err != nil {
 			errs = append(errs, fmt.Errorf("impairment router stop: %w", err))
