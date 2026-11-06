@@ -336,6 +336,7 @@ func (c *Client) ensureImpairmentRouter() error {
 			return
 		}
 		c.impairmentRouter = router
+		c.log.Infof("impairment router started for %s with %d scheduled steps", c.env.config.Spec.Network.ServerIP, len(c.env.config.Spec.Network.Impairment.Schedule))
 		if steps := c.env.config.Spec.Network.Impairment.Schedule; len(steps) > 0 {
 			c.impairmentDone = make(chan struct{})
 			go c.runImpairmentSchedule(router, steps, time.Now())
