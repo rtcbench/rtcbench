@@ -572,3 +572,44 @@ func int64Ptr(v int64) *int64 {
 func strPtr(v string) *string {
 	return &v
 }
+
+func TestImpairmentScheduleValidationAndConversion(t *testing.T) {
+	cfg := &YAMLImpairmentConfig{
+		Profiles: map[string]*YAMLImpairmentProfile{
+			"uplink": {BandwidthKbps: intPtr(20000), Latency: strPtr("10ms"), LossPercent: intPtr(1)},
+		},
+		Default: "uplink",
+		Schedule: []YAMLImpairmentStep{
+			{After: strPtr("45s"), Profile: "uplink", YAMLImpairmentProfile: YAMLImpairmentProfile{BandwidthKbps: intPtr(20000), Latency: strPtr("10ms")}},
+			{After: strPtr("20s"), Profile: "uplink", YAMLImpairmentProfile: YAMLImpairmentProfile{BandwidthKbps: intPtr(500), Latency: strPtr("150ms"), Jitter: strPtr("20ms")}},
+		},
+	}
+	if errs := validateImpairment(cfg); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	converted := mustConvertImpairment(cfg)
+	if len(converted.Schedule) != 2 || converted.Schedule[0].After != 20*time.Second || converted.Schedule[1].After != 45*time.Second {
+		t.Fatalf("schedule = %+v", converted.Schedule)
+	}
+	profile := converted.Profiles["uplink"]
+	converted.Schedule[0].apply(profile)
+	if profile.BandwidthBps != 500_000 || profile.BaseLatency != 150*time.Millisecond || profile.JitterStddev != 20*time.Millisecond || profile.LossPercent != 1 {
+		t.Fatalf("after first step = %+v", profile)
+	}
+	converted.Schedule[1].apply(profile)
+	if profile.BandwidthBps != 20_000_000 || profile.BaseLatency != 10*time.Millisecond || profile.JitterStddev != 20*time.Millisecond {
+		t.Fatalf("after second step = %+v", profile)
+	}
+	for _, bad := range []YAMLImpairmentStep{
+		{Profile: "uplink"},
+		{After: strPtr("-1s"), Profile: "uplink"},
+		{After: strPtr("1s")},
+		{After: strPtr("1s"), Profile: "missing"},
+		{After: strPtr("1s"), Profile: "uplink", YAMLImpairmentProfile: YAMLImpairmentProfile{LossPercent: intPtr(101)}},
+	} {
+		cfg.Schedule = []YAMLImpairmentStep{bad}
+		if errs := validateImpairment(cfg); len(errs) == 0 {
+			t.Fatalf("accepted step %+v", bad)
+		}
+	}
+}

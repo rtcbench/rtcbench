@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net"
@@ -82,6 +83,9 @@ var (
 	ErrImpairmentAssignmentRoleInvalid    = errors.New("spec.network.impairment.assignments[*].match.role must be 'sender' or 'viewer'")
 	ErrImpairmentAssignmentPatternInvalid = errors.New("spec.network.impairment.assignments[*].match.userIDPattern must be a valid glob")
 	ErrImpairmentAssignmentIndexRange     = errors.New("spec.network.impairment.assignments[*].match.userIndexRange must be [min,max] with min<=max or max=-1")
+	ErrImpairmentStepAfterInvalid         = errors.New("spec.network.impairment.schedule[*].after must be a duration >= 0")
+	ErrImpairmentStepProfileEmpty         = errors.New("spec.network.impairment.schedule[*].profile is required")
+	ErrImpairmentStepProfileUnknown       = errors.New("spec.network.impairment.schedule[*].profile references an unknown profile")
 
 	ErrMissingLoggingDirectory = errors.New("missing spec.logging.directory pathname")
 	ErrInvalidConsoleLevel     = errors.New("invalid spec.logging.consoleLevel string, must match " + logLevelRegex.String())
@@ -931,6 +935,39 @@ type ImpairmentConfig struct {
 	Profiles    map[string]*ImpairmentProfile
 	Assignments []ImpairmentAssignment
 	Default     string
+	Schedule    []ImpairmentStep
+}
+
+type ImpairmentStep struct {
+	After        time.Duration
+	Profile      string
+	BandwidthBps *int
+	BurstBytes   *int
+	QueueLatency *time.Duration
+	BaseLatency  *time.Duration
+	JitterStddev *time.Duration
+	LossPercent  *int
+}
+
+func (s ImpairmentStep) apply(p *ImpairmentProfile) {
+	if s.BandwidthBps != nil {
+		p.BandwidthBps = *s.BandwidthBps
+	}
+	if s.BurstBytes != nil {
+		p.BurstBytes = *s.BurstBytes
+	}
+	if s.QueueLatency != nil {
+		p.QueueLatency = *s.QueueLatency
+	}
+	if s.BaseLatency != nil {
+		p.BaseLatency = *s.BaseLatency
+	}
+	if s.JitterStddev != nil {
+		p.JitterStddev = *s.JitterStddev
+	}
+	if s.LossPercent != nil {
+		p.LossPercent = *s.LossPercent
+	}
 }
 
 type ImpairmentProfile struct {
@@ -967,6 +1004,13 @@ type YAMLImpairmentConfig struct {
 	Profiles    map[string]*YAMLImpairmentProfile `yaml:"profiles"`
 	Assignments []YAMLImpairmentAssignment        `yaml:"assignments,omitempty"`
 	Default     string                            `yaml:"default"`
+	Schedule    []YAMLImpairmentStep              `yaml:"schedule,omitempty"`
+}
+
+type YAMLImpairmentStep struct {
+	After                 *string `yaml:"after"`
+	Profile               string  `yaml:"profile"`
+	YAMLImpairmentProfile `yaml:",inline"`
 }
 
 type YAMLImpairmentProfile struct {
@@ -1021,45 +1065,29 @@ func validateImpairment(c *YAMLImpairmentConfig) []error {
 		if name == "" {
 			errs = append(errs, ErrImpairmentProfileNameEmpty)
 		}
-		if p.BandwidthKbps != nil && *p.BandwidthKbps < 0 {
-			errs = append(errs, ErrImpairmentProfileBandwidthNeg)
-		}
-		if p.BurstBytes != nil && *p.BurstBytes < 0 {
-			errs = append(errs, fmt.Errorf("impairment profile %q: burstBytes must be nonnegative", name))
-		}
-		if p.QueueLatency != nil {
-			d, err := time.ParseDuration(*p.QueueLatency)
-			if err != nil || d < 0 {
-				errs = append(errs, fmt.Errorf("impairment profile %q: invalid queueLatency %q", name, *p.QueueLatency))
-			}
-		}
-		if p.Latency != nil {
-			d, err := time.ParseDuration(*p.Latency)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("%w: %v", ErrImpairmentProfileLatencyNeg, err))
-			} else if d < 0 {
-				errs = append(errs, ErrImpairmentProfileLatencyNeg)
-			}
-		}
-		if p.Jitter != nil {
-			d, err := time.ParseDuration(*p.Jitter)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("%w: %v", ErrImpairmentProfileJitterNeg, err))
-			} else if d < 0 {
-				errs = append(errs, ErrImpairmentProfileJitterNeg)
-			}
-		}
-		if p.LossPercent != nil && (*p.LossPercent < 0 || *p.LossPercent > 100) {
-			errs = append(errs, ErrImpairmentProfileLossRange)
-		}
+		errs = append(errs, validateImpairmentProfile(name, p)...)
 	}
-
 	if c.Default == "" {
 		errs = append(errs, ErrImpairmentDefaultMissing)
 	} else if _, ok := c.Profiles[c.Default]; !ok {
 		errs = append(errs, ErrImpairmentDefaultUnknown)
 	}
 
+	for i, step := range c.Schedule {
+		if step.After == nil {
+			errs = append(errs, fmt.Errorf("(@%d): %w", i, ErrImpairmentStepAfterInvalid))
+		} else if d, err := time.ParseDuration(*step.After); err != nil || d < 0 {
+			errs = append(errs, fmt.Errorf("(@%d): %w", i, ErrImpairmentStepAfterInvalid))
+		}
+		if step.Profile == "" {
+			errs = append(errs, fmt.Errorf("(@%d): %w", i, ErrImpairmentStepProfileEmpty))
+		} else if _, ok := c.Profiles[step.Profile]; !ok {
+			errs = append(errs, fmt.Errorf("(@%d): %w", i, ErrImpairmentStepProfileUnknown))
+		}
+		for _, err := range validateImpairmentProfile(fmt.Sprintf("schedule[%d]", i), &step.YAMLImpairmentProfile) {
+			errs = append(errs, fmt.Errorf("(@%d): %w", i, err))
+		}
+	}
 	for i, a := range c.Assignments {
 		if a.Profile == "" {
 			errs = append(errs, fmt.Errorf("(@%d): %w", i, ErrImpairmentAssignmentProfileEmpty))
@@ -1090,6 +1118,42 @@ func validateImpairment(c *YAMLImpairmentConfig) []error {
 		}
 	}
 
+	return errs
+}
+
+func validateImpairmentProfile(name string, p *YAMLImpairmentProfile) []error {
+	var errs []error
+	if p.BandwidthKbps != nil && *p.BandwidthKbps < 0 {
+		errs = append(errs, ErrImpairmentProfileBandwidthNeg)
+	}
+	if p.BurstBytes != nil && *p.BurstBytes < 0 {
+		errs = append(errs, fmt.Errorf("impairment profile %q: burstBytes must be nonnegative", name))
+	}
+	if p.QueueLatency != nil {
+		d, err := time.ParseDuration(*p.QueueLatency)
+		if err != nil || d < 0 {
+			errs = append(errs, fmt.Errorf("impairment profile %q: invalid queueLatency %q", name, *p.QueueLatency))
+		}
+	}
+	if p.Latency != nil {
+		d, err := time.ParseDuration(*p.Latency)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%w: %v", ErrImpairmentProfileLatencyNeg, err))
+		} else if d < 0 {
+			errs = append(errs, ErrImpairmentProfileLatencyNeg)
+		}
+	}
+	if p.Jitter != nil {
+		d, err := time.ParseDuration(*p.Jitter)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%w: %v", ErrImpairmentProfileJitterNeg, err))
+		} else if d < 0 {
+			errs = append(errs, ErrImpairmentProfileJitterNeg)
+		}
+	}
+	if p.LossPercent != nil && (*p.LossPercent < 0 || *p.LossPercent > 100) {
+		errs = append(errs, ErrImpairmentProfileLossRange)
+	}
 	return errs
 }
 
@@ -1143,6 +1207,24 @@ func mustConvertImpairment(yc *YAMLImpairmentConfig) *ImpairmentConfig {
 		c.Profiles[name] = p
 	}
 
+	for _, ys := range yc.Schedule {
+		step := ImpairmentStep{Profile: ys.Profile}
+		step.After, _ = time.ParseDuration(*ys.After)
+		if ys.BandwidthKbps != nil {
+			bps := *ys.BandwidthKbps * 1000
+			step.BandwidthBps = &bps
+		}
+		step.BurstBytes = ys.BurstBytes
+		step.LossPercent = ys.LossPercent
+		for field, value := range map[**time.Duration]*string{&step.QueueLatency: ys.QueueLatency, &step.BaseLatency: ys.Latency, &step.JitterStddev: ys.Jitter} {
+			if value != nil {
+				d, _ := time.ParseDuration(*value)
+				*field = &d
+			}
+		}
+		c.Schedule = append(c.Schedule, step)
+	}
+	slices.SortStableFunc(c.Schedule, func(a, b ImpairmentStep) int { return cmp.Compare(a.After, b.After) })
 	for i, ya := range yc.Assignments {
 		a := ImpairmentAssignment{Profile: ya.Profile}
 		if ya.Match.Role != nil {
