@@ -45,6 +45,12 @@ const mark = (key: string, value: unknown = (Date.now() - started) / 1000) =>
   (marks[key] = value);
 const until = (ms: number) =>
   page.waitForTimeout(Math.max(0, started + ms - Date.now()));
+const scrollTo = (heading: RegExp) =>
+  page
+    .getByRole("heading", { name: heading })
+    .evaluate((node) =>
+      node.scrollIntoView({ behavior: "smooth", block: "start" }),
+    );
 
 await page.goto(base + "runs");
 await page.addStyleTag({ content: `html { zoom: ${scale}; }` });
@@ -70,12 +76,42 @@ const plot = page
 await plot.waitFor();
 await until(at("DEMO_FOCUS", 20));
 mark("focus");
-await page
-  .getByRole("heading", { name: /^Timeline/ })
-  .evaluate((heading) =>
-    heading.scrollIntoView({ behavior: "smooth", block: "start" }),
+await scrollTo(/^Timeline/);
+
+if (Number(process.env.DEMO_VIEWERS ?? 34) < seconds) {
+  await until(at("DEMO_VIEWERS", 34));
+  mark("viewers");
+  await scrollTo(/^Viewers/);
+  await page.waitForTimeout(800);
+  const table = page
+    .getByRole("table", { name: "Viewers" })
+    .locator("xpath=ancestor::*[@data-slot='table-container']");
+  mark("viewersScroll");
+  await table.evaluate(
+    (node, { px, ms }) =>
+      new Promise<void>((resolve) => {
+        const from = node.scrollTop;
+        const t0 = performance.now();
+        const step = (now: number) => {
+          const k = Math.min(1, (now - t0) / ms);
+          node.scrollTop = from + px * k;
+          if (k < 1) requestAnimationFrame(step);
+          else resolve();
+        };
+        requestAnimationFrame(step);
+      }),
+    {
+      px: Number(process.env.DEMO_VIEWERS_PX ?? 3600),
+      ms: Number(process.env.DEMO_VIEWERS_MS ?? 11000),
+    },
   );
-await until(at("DEMO_SWEEP", 24));
+  mark("viewersEnd");
+  await until(at("DEMO_BACK", 47));
+  mark("back");
+  await scrollTo(/^Timeline/);
+}
+
+await until(at("DEMO_SWEEP", 62));
 mark("sweep");
 const box = await plot.boundingBox();
 if (box) {
@@ -89,13 +125,6 @@ if (box) {
   }
 }
 mark("sweepEnd");
-await until(at("DEMO_SCROLL", 32));
-mark("scroll");
-await page
-  .getByRole("heading", { name: /^Viewers/ })
-  .evaluate((heading) =>
-    heading.scrollIntoView({ behavior: "smooth", block: "start" }),
-  );
 if (Number(process.env.DEMO_RUNS ?? 41) < seconds) {
   await until(at("DEMO_RUNS", 41));
   mark("runs");
