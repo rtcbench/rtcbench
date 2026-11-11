@@ -155,5 +155,6 @@ test("chart labels stay readable and inside the chart when resized", async ({
       })
       .toBe(true);
     await expect(chart).toContainText("2,512");
+    await expect(chart).toContainText("86×");
   }
 });

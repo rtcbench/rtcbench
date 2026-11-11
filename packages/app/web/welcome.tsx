@@ -727,9 +727,10 @@ function Scaling() {
     observer.observe(svg.current!);
     return () => observer.disconnect();
   }, []);
-  const height = width < 480 ? 260 : 320;
+  const compact = width < 480;
+  const height = compact ? 260 : 320;
   const left = 48;
-  const right = 18;
+  const right = compact ? 68 : 86;
   const top = 28;
   const bottom = 56;
   const plot = { w: width - left - right, h: height - top - bottom };
@@ -748,6 +749,14 @@ function Scaling() {
       .map((value, index) => `${index ? "L" : "M"}${point(value, index)}`)
       .join(" ");
   const ratio = Math.floor(scaling.rtcbench[last]! / scaling.chromium[last]!);
+  const brace = (bx: number, y1: number, y2: number, w = 7) => {
+    const mid = (y1 + y2) / 2;
+    return `M${bx} ${y1} Q${bx + w} ${y1} ${bx + w} ${y1 + w} L${bx + w} ${mid - w} Q${bx + w} ${mid} ${bx + 2 * w} ${mid} Q${bx + w} ${mid} ${bx + w} ${mid + w} L${bx + w} ${y2 - w} Q${bx + w} ${y2} ${bx} ${y2}`;
+  };
+  const gap = {
+    x: x(last) + (compact ? 47 : 56),
+    y: (y(scaling.rtcbench[last]!) + y(scaling.chromium[last]!)) / 2,
+  };
   const title = (name: string, index: number, value: number) =>
     `${name}, ${cores[index]} cores: ${number(value)} receivers`;
   return (
@@ -879,6 +888,40 @@ function Scaling() {
             </text>
           </g>
         ))}
+        <path
+          d={brace(
+            x(last) + 12,
+            y(scaling.rtcbench[last]!),
+            y(scaling.chromium[last]!),
+          )}
+          fill="none"
+          strokeWidth={1.5}
+          className="labui:stroke-muted-foreground"
+        />
+        <text
+          x={gap.x}
+          y={gap.y + (compact ? 6 : 3)}
+          textAnchor="middle"
+          className={cn(
+            "labui:fill-foreground labui:font-display labui:font-semibold",
+            compact ? "labui:text-lg" : "labui:text-2xl",
+          )}
+        >
+          {ratio}×
+        </text>
+        {!compact && (
+          <text
+            x={gap.x}
+            y={gap.y + 26}
+            textAnchor="middle"
+            className="labui:fill-muted-foreground"
+          >
+            <tspan x={gap.x}>more</tspan>
+            <tspan x={gap.x} dy="1.15em">
+              streams
+            </tspan>
+          </text>
+        )}
       </svg>
       <figcaption className="labui:flex labui:flex-col labui:gap-1 labui:text-sm labui:text-muted-foreground">
         <span>
