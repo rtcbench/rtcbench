@@ -193,6 +193,7 @@ it("opens tabs from the app and links to the paper", () => {
   expect(html).toContain('aria-expanded="false"');
   expect(html).toMatch(/<h2[^>]*><button/);
   expect(html).not.toContain("Read the paper");
+  expect(html).toContain("sustaining up to 86× more emulated participants");
   expect(html).toContain("https://www.linkedin.com/in/evanram");
   expect(html).toContain("https://2026.acmmm.org/");
   expect(html).toContain("Configs");
