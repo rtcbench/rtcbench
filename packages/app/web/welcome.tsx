@@ -375,6 +375,7 @@ export function Welcome({
 
       <div className="labui:flex labui:flex-col labui:gap-8">
         <Paper />
+        <Abstract />
         <Scaling />
       </div>
     </div>
@@ -1055,6 +1056,19 @@ function Paper() {
     </section>
   );
 }
+function Abstract() {
+  return (
+    <section className="labui:order-last labui:flex labui:flex-col labui:gap-2 labui:text-sm labui:leading-6 labui:sm:order-none labui:sm:-mt-4 labui:sm:ml-11 labui:lg:ml-0">
+      <h3 className="labui:font-semibold">Abstract</h3>
+      {paper.abstract.map((paragraph) => (
+        <p key={paragraph} className="labui:text-muted-foreground">
+          {paragraph}
+        </p>
+      ))}
+    </section>
+  );
+}
+
 function CodeBlock({
   value,
   label,
