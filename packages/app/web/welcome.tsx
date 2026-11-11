@@ -1043,7 +1043,7 @@ function Paper() {
               asChild
               className="labui:bg-[#d32f2f] labui:text-white labui:hover:bg-[#b71c1c]"
             >
-              <a href={paper.pdf} target="_blank" rel="noreferrer">
+              <a href={paper.url} target="_blank" rel="noreferrer">
                 <FileTextIcon aria-hidden="true" />
                 Read the paper
               </a>
