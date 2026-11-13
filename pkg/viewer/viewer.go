@@ -13,6 +13,7 @@ import (
 	"github.com/pion/webrtc/v4"
 	"github.com/rtcbench/rtcbench/pkg/gcc"
 	"github.com/rtcbench/rtcbench/pkg/pcap"
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 	"github.com/rtcbench/rtcbench/pkg/vp9"
 	"github.com/rtcbench/rtcbench/pkg/vp9_stats"
 )
@@ -60,6 +61,15 @@ type Config struct {
 	PacketCaptureDir  string `json:"packet_capture_dir"` // if non-empty, write pcap file here
 
 	SampleInterval time.Duration `json:"sample_interval"`
+
+	Receiver *tuning.Receiver `json:"-"`
+}
+
+func (c *Config) receiver() tuning.Receiver {
+	if c.Receiver != nil {
+		return *c.Receiver
+	}
+	return tuning.Default().Receiver
 }
 
 func (c *Config) verify() error {
@@ -139,7 +149,8 @@ func (v *Viewer) run(done <-chan struct{}) error {
 
 		vp9RTPPayloadType = v.config.VP9RTPPayloadType
 		vp9PayloadDesc    vp9.PayloadDescriptor
-		vp9FrameStats     = vp9_stats.NewFrameStatistics(v.config.StatsBufferSize)
+		receiverTuning    = v.config.receiver()
+		vp9FrameStats     = vp9_stats.NewTunedFrameStatistics(v.config.StatsBufferSize, receiverTuning)
 		vp9QualitySample  vp9_stats.VideoQualitySample
 
 		packetsInSample  int
@@ -179,7 +190,7 @@ loop:
 			break loop
 		default:
 		}
-		if err = v.track.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		if err = v.track.SetReadDeadline(time.Now().Add(receiverTuning.TimerInterval)); err != nil {
 			break loop
 		}
 		var attributes interceptor.Attributes

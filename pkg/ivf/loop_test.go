@@ -22,7 +22,7 @@ func TestCanceledLoopsCloseSource(t *testing.T) {
 			if svc {
 				SVCLoopIntoTrackUntil(ctx, nil, nil, src, SVCConfig{}, nil)
 			} else {
-				LoopIntoTrackUntil(ctx, nil, nil, src, nil)
+				LoopIntoTrackUntil(ctx, nil, nil, src, nil, 0)
 			}
 			if _, err := file.Stat(); err == nil {
 				t.Fatal("source file is still open after loop exit")

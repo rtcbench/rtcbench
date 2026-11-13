@@ -13,6 +13,7 @@ import (
 	"github.com/pion/webrtc/v4"
 	"github.com/rtcbench/rtcbench/pkg/gcc"
 	"github.com/rtcbench/rtcbench/pkg/log"
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 )
 
 type apiConfig struct {
@@ -22,6 +23,7 @@ type apiConfig struct {
 
 	interceptors      []interceptor.Factory
 	keyframeRequested *atomic.Bool
+	tuning            *tuning.WebRTC
 }
 
 type ImpairmentBinding struct {
@@ -126,6 +128,10 @@ func WithKeyframeRequested(requested *atomic.Bool) Option {
 	return func(c *apiConfig) { c.keyframeRequested = requested }
 }
 
+func WithTuning(t *tuning.WebRTC) Option {
+	return func(c *apiConfig) { c.tuning = t }
+}
+
 func WithImpairment(b *ImpairmentBinding) Option {
 	return func(c *apiConfig) { c.impairment = b }
 }
@@ -188,7 +194,7 @@ func NewAPI(clientIP string, vp9PT uint8, opts ...Option) (*webrtc.API, error) {
 	}
 	if err := m.RegisterCodec(webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: "video/rtx", ClockRate: 90000, SDPFmtpLine: fmt.Sprintf("apt=%d", vp9PT)},
-		PayloadType: rtxPT,
+		PayloadType:        rtxPT,
 	}, webrtc.RTPCodecTypeVideo); err != nil {
 		return nil, fmt.Errorf("register VP9 RTX codec: %w", err)
 	}
@@ -204,7 +210,7 @@ func NewAPI(clientIP string, vp9PT uint8, opts ...Option) (*webrtc.API, error) {
 	registry := &interceptor.Registry{}
 	registry.Add(gcc.NACKRepairFactory{})
 	if cfg.interceptors == nil {
-		if err := webrtc.RegisterDefaultInterceptorsWithOptions(m, registry, webrtc.WithNackGeneratorOptions(nack.GeneratorMaxNacksPerPacket(10))); err != nil {
+		if err := webrtc.RegisterDefaultInterceptorsWithOptions(m, registry, webrtc.WithNackGeneratorOptions(nack.GeneratorMaxNacksPerPacket(uint16(tuning.OrDefault(cfg.tuning).Retransmission.MaxNacksPerPacket)))); err != nil {
 			return nil, fmt.Errorf("register default interceptors: %w", err)
 		}
 	}

@@ -9,6 +9,8 @@ import (
 
 	"github.com/pion/webrtc/v4"
 	"github.com/rtcbench/rtcbench/pkg/log"
+
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 )
 
 type padCall struct {
@@ -36,7 +38,7 @@ func runPadded(t *testing.T, frame []byte, target int64, duration time.Duration,
 	if layerRates == nil {
 		layerRates = []int{100_000, 5_000_000} // the top layer stays off, so padding applies
 	}
-	cfg := SVCConfig{NumSpatialLayers: 2, NumTemporalLayers: 1, TargetBitrateBps: 1_000_000, LayerBitratesBps: layerRates, PaddingBitrateBps: 600_000, BurstInterval: -1}
+	cfg := SVCConfig{NumSpatialLayers: 2, NumTemporalLayers: 1, TargetBitrateBps: 1_000_000, LayerBitratesBps: layerRates, PaddingBitrateBps: 600_000, Tuning: tuned(func(t *tuning.WebRTC) { t.Pacing.BurstInterval = 0 })}
 	cfg.Pad = func(bytes int) int {
 		calls = append(calls, padCall{time.Now(), bytes, len(binding.packets)})
 		return bytes
@@ -143,7 +145,7 @@ func TestRetransmissionsChargedEveryPicture(t *testing.T) {
 		}
 		var rate atomic.Int64
 		rate.Store(2_000_000) // both layers on: no padding due
-		cfg := SVCConfig{NumSpatialLayers: 2, NumTemporalLayers: 1, TargetBitrateBps: 1_000_000, LayerBitratesBps: []int{100_000, 900_000}, PaddingBitrateBps: 600_000, BurstInterval: -1}
+		cfg := SVCConfig{NumSpatialLayers: 2, NumTemporalLayers: 1, TargetBitrateBps: 1_000_000, LayerBitratesBps: []int{100_000, 900_000}, PaddingBitrateBps: 600_000, Tuning: tuned(func(t *tuning.WebRTC) { t.Pacing.BurstInterval = 0 })}
 		last := time.Now()
 		cfg.Pad = func(bytes int) int {
 			repaired := int(time.Since(last).Seconds() * 100_000 / 8) // 100 kbps of retransmissions

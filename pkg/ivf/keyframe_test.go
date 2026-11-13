@@ -11,6 +11,8 @@ import (
 
 	"github.com/pion/webrtc/v4"
 	"github.com/rtcbench/rtcbench/pkg/log"
+
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 )
 
 func TestSkipToKeyframe(t *testing.T) {
@@ -104,7 +106,7 @@ func TestSendLoopsThrottleKeyframeRequests(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					go LoopIntoTrackUntil(ctx, l, track, src, &requested)
+					go LoopIntoTrackUntil(ctx, l, track, src, &requested, tuning.Default().Keyframes.MinInterval)
 				}
 				synctest.Wait()
 				if len(src.seeks) != 1 || !src.seeks[0].Equal(start) {

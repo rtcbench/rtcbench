@@ -3,12 +3,15 @@ package ivf
 import (
 	"math"
 	"time"
+
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 )
 
 // Chromium quality_scaler.cc and quality_scaling_experiment.cc use these VP9
 // thresholds. Layer frames in one picture share a timestamp, so only the first
 // advances the time-weighted averages.
 type qualityScaler struct {
+	p          tuning.QualityScaler
 	high, low  expFilter
 	drops      movingAverage
 	frames     int
@@ -16,16 +19,6 @@ type qualityScaler struct {
 	nextCheck  time.Time
 	lastSample time.Time
 }
-
-const (
-	qpLow, qpHigh  = 149, 205
-	qpCheckPeriod  = 2 * time.Second
-	qpCheckSlower  = 2.5
-	qpMinFrames    = 60
-	qpDropPercent  = 60
-	qpDecayPerMsHi = .9995
-	qpDecayPerMsLo = .9999
-)
 
 // expFilter is rtc::ExpFilter: the decay is raised to the time between samples.
 type expFilter struct {
@@ -64,8 +57,8 @@ func (m *movingAverage) average() int {
 	return m.sum / len(m.samples)
 }
 
-func newQualityScaler(now time.Time) *qualityScaler {
-	return &qualityScaler{high: expFilter{decay: qpDecayPerMsHi}, low: expFilter{decay: qpDecayPerMsLo}, nextCheck: now.Add(qpCheckPeriod)}
+func newQualityScaler(now time.Time, p tuning.QualityScaler) *qualityScaler {
+	return &qualityScaler{p: p, high: expFilter{decay: p.FastAlpha}, low: expFilter{decay: p.SlowAlpha}, nextCheck: now.Add(p.CheckPeriod)}
 }
 
 func (q *qualityScaler) report(now time.Time, qp int) {
@@ -91,12 +84,12 @@ func (q *qualityScaler) check(now time.Time) int {
 		return 0
 	}
 	decision := 0
-	enough := q.frames >= qpMinFrames
+	enough := q.frames >= q.p.MinFrames
 	if enough {
 		switch {
-		case q.drops.average() >= qpDropPercent, q.high.set && int(q.high.value) > qpHigh:
+		case q.drops.average() >= q.p.DropPercent, q.high.set && int(q.high.value) > q.p.HighQP:
 			decision = -1
-		case q.low.set && int(q.low.value) <= qpLow:
+		case q.low.set && int(q.low.value) <= q.p.LowQP:
 			decision = 1
 		}
 	}
@@ -107,13 +100,13 @@ func (q *qualityScaler) check(now time.Time) int {
 			q.scaledDown = true
 		}
 	}
-	period := qpCheckPeriod
+	period := q.p.CheckPeriod
 	switch {
 	case !q.scaledDown:
 	case !enough:
 		period /= 2
 	default:
-		period = time.Duration(float64(period) * qpCheckSlower)
+		period = time.Duration(float64(period) * q.p.SlowerCheckFactor)
 	}
 	q.nextCheck = now.Add(period)
 	return decision
@@ -127,6 +120,7 @@ func (q *qualityScaler) check(now time.Time) int {
 // cannot be dropped, so the sender counts the ones libvpx would have dropped for the quality
 // scaler and sends them all.
 type frameDropper struct {
+	p                 tuning.FrameDropper
 	bitsOff           float64
 	decimation, count int
 	started           bool
@@ -134,11 +128,11 @@ type frameDropper struct {
 
 func (d *frameDropper) picture(targetBps float64, bits int, dur time.Duration) bool {
 	if !d.started {
-		d.bitsOff, d.started = .5*targetBps, true
+		d.bitsOff, d.started = d.p.InitialBuffer.Seconds()*targetBps, true
 	}
 	drop := d.bitsOff < 0
 	if !drop {
-		mark := .3 * .6 * targetBps
+		mark := d.p.DropThresholdPercent / 100 * d.p.OptimalBuffer.Seconds() * targetBps
 		if d.bitsOff > mark && d.decimation > 0 {
 			d.decimation--
 		} else if d.bitsOff <= mark && d.decimation == 0 {
@@ -159,8 +153,8 @@ func (d *frameDropper) picture(targetBps float64, bits int, dur time.Duration) b
 	if !drop {
 		d.bitsOff -= float64(bits)
 	}
-	d.bitsOff = min(d.bitsOff, targetBps)
+	d.bitsOff = min(d.bitsOff, d.p.MaxBuffer.Seconds()*targetBps)
 	return drop
 }
 
-func (d *frameDropper) reset() { *d = frameDropper{} }
+func (d *frameDropper) reset() { *d = frameDropper{p: d.p} }

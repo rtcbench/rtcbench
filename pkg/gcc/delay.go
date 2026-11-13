@@ -1,6 +1,11 @@
 package gcc
 
-import "math"
+import (
+	"math"
+	"time"
+
+	"github.com/rtcbench/rtcbench/pkg/tuning"
+)
 
 type arrivalGroup struct {
 	firstSend, lastSend, firstArrival, lastArrival int64
@@ -17,10 +22,23 @@ type delayEstimator struct {
 	overTime                                          float64
 	lastThreshold                                     int64
 	usage                                             string
+	trendline                                         tuning.Trendline
+	groupUS, burstUS, maxBurstUS, maxDeltaUS          int64
+	overusingMs                                       float64
 }
 
-func newDelayEstimator() delayEstimator {
-	return delayEstimator{threshold: 12.5, overTime: -1, usage: "normal"}
+func newDelayEstimator(t tuning.BandwidthEstimation) delayEstimator {
+	return delayEstimator{
+		threshold:   t.Trendline.InitialThresholdMs,
+		overTime:    -1,
+		usage:       "normal",
+		trendline:   t.Trendline,
+		groupUS:     t.InterArrival.SendTimeGroupLength.Microseconds(),
+		burstUS:     t.InterArrival.BurstDeltaThreshold.Microseconds(),
+		maxBurstUS:  t.InterArrival.MaxBurstDuration.Microseconds(),
+		maxDeltaUS:  t.InterArrival.ArrivalTimeOffsetThreshold.Microseconds(),
+		overusingMs: float64(t.Trendline.OverusingTimeThreshold) / float64(time.Millisecond),
+	}
 }
 
 func (e *delayEstimator) addArrival(sent, arrived int64) {
@@ -33,11 +51,11 @@ func (e *delayEstimator) addArrival(sent, arrived int64) {
 		return
 	}
 	arrivalGap, sendGap := arrived-g.lastArrival, sent-g.lastSend
-	burst := arrivalGap >= 0 && arrivalGap <= 5_000 && arrivalGap < sendGap && arrived-g.firstArrival < 100_000
-	if sent-g.firstSend > 5_000 && !burst {
+	burst := arrivalGap >= 0 && arrivalGap <= e.burstUS && arrivalGap < sendGap && arrived-g.firstArrival < e.maxBurstUS
+	if sent-g.firstSend > e.groupUS && !burst {
 		if e.previous.valid {
 			sendDelta, recvDelta := g.lastSend-e.previous.lastSend, g.lastArrival-e.previous.lastArrival
-			if recvDelta >= 0 && recvDelta < 3_000_000 && sendDelta > 0 {
+			if recvDelta >= 0 && recvDelta < e.maxDeltaUS && sendDelta > 0 {
 				e.addDelay(float64(sendDelta)/1000, float64(recvDelta)/1000, g.lastArrival)
 			}
 		}
@@ -50,22 +68,23 @@ func (e *delayEstimator) addArrival(sent, arrived int64) {
 }
 
 func (e *delayEstimator) addDelay(sentDelta, recvDelta float64, arrival int64) {
+	tl := &e.trendline
 	e.deltas = min(e.deltas+1, 1000)
 	e.accumulated += recvDelta - sentDelta
-	e.smoothed = .9*e.smoothed + .1*e.accumulated
+	e.smoothed = tl.SmoothingCoefficient*e.smoothed + (1-tl.SmoothingCoefficient)*e.accumulated
 	e.delayWindow = append(e.delayWindow, delayPoint{float64(arrival) / 1000, e.smoothed})
-	if len(e.delayWindow) > 20 {
+	if len(e.delayWindow) > tl.WindowSize {
 		e.delayWindow = e.delayWindow[1:]
 	}
 	trend := e.trend
-	if len(e.delayWindow) == 20 {
+	if len(e.delayWindow) == tl.WindowSize {
 		var x, y, numerator, denominator float64
 		for _, p := range e.delayWindow {
 			x += p.at
 			y += p.delay
 		}
-		x /= 20
-		y /= 20
+		x /= float64(tl.WindowSize)
+		y /= float64(tl.WindowSize)
 		for _, p := range e.delayWindow {
 			numerator += (p.at - x) * (p.delay - y)
 			denominator += (p.at - x) * (p.at - x)
@@ -74,7 +93,7 @@ func (e *delayEstimator) addDelay(sentDelta, recvDelta float64, arrival int64) {
 			trend = numerator / denominator
 		}
 	}
-	e.modified = float64(min(e.deltas, 60)) * 4 * trend
+	e.modified = float64(min(e.deltas, tl.MinNumDeltas)) * tl.ThresholdGain * trend
 	if e.modified > e.threshold {
 		if e.overTime < 0 {
 			e.overTime = sentDelta / 2
@@ -82,7 +101,7 @@ func (e *delayEstimator) addDelay(sentDelta, recvDelta float64, arrival int64) {
 			e.overTime += sentDelta
 		}
 		e.overCount++
-		if e.overTime > 10 && e.overCount > 1 && trend >= e.trend {
+		if e.overTime > e.overusingMs && e.overCount > 1 && trend >= e.trend {
 			e.usage = "overuse"
 			e.overTime = 0
 			e.overCount = 0
@@ -95,14 +114,14 @@ func (e *delayEstimator) addDelay(sentDelta, recvDelta float64, arrival int64) {
 		}
 	}
 	e.trend = trend
-	if e.lastThreshold != 0 && math.Abs(e.modified) <= e.threshold+15 {
-		gain := .0087
+	if e.lastThreshold != 0 && math.Abs(e.modified) <= e.threshold+tl.MaxAdaptOffsetMs {
+		gain := tl.ThresholdUpGain
 		if math.Abs(e.modified) < e.threshold {
-			gain = .039
+			gain = tl.ThresholdDownGain
 		}
 		delta := min(max(float64(arrival-e.lastThreshold)/1000, 0), 100)
 		e.threshold += gain * (math.Abs(e.modified) - e.threshold) * delta
-		e.threshold = min(max(e.threshold, 6), 600)
+		e.threshold = min(max(e.threshold, tl.MinThresholdMs), tl.MaxThresholdMs)
 	}
 	e.lastThreshold = arrival
 }

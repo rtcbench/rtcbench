@@ -4,7 +4,21 @@ import (
 	"math"
 	"testing"
 	"time"
+
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 )
+
+func tuned(change func(*tuning.WebRTC)) *tuning.WebRTC {
+	t := tuning.Default()
+	change(&t)
+	return &t
+}
+
+func pacing(factor float64, burst time.Duration) tuning.Pacing {
+	p := tuning.Default().Pacing
+	p.Factor, p.BurstInterval = factor, burst
+	return p
+}
 
 func TestTemporalLayerID(t *testing.T) {
 	tests := []struct {
@@ -118,7 +132,7 @@ func TestSelectSpatialLayers(t *testing.T) {
 
 		{"hysteresis 1: undecided at the total", 3_500_000, 0,
 			SVCConfig{NumSpatialLayers: 3, NumTemporalLayers: 3, TargetBitrateBps: 3_500_000,
-				LayerBitratesBps: []int{200_000, 800_000, 2_500_000}, HysteresisFactor: 1}, 3},
+				LayerBitratesBps: []int{200_000, 800_000, 2_500_000}, Tuning: tuned(func(t *tuning.WebRTC) { t.Layers.Hysteresis = 1 })}, 3},
 
 		{"single layer", 10_000, 0, SVCConfig{NumSpatialLayers: 1, NumTemporalLayers: 1, TargetBitrateBps: 3_500_000}, 1},
 		{"no bitrate information sends all layers", 100_000, 0, SVCConfig{NumSpatialLayers: 3, NumTemporalLayers: 3}, 3},
@@ -170,26 +184,26 @@ func TestSelectLayersMonotonicWhenBitrateFalls(t *testing.T) {
 }
 
 func TestPacingRate(t *testing.T) {
-	if got := pacingRate(2.5, 3_000_000, 15_000, 40*time.Millisecond); got != 7_500_000 {
+	if got := newPacer(pacing(2.5, 40*time.Millisecond)).rate(3_000_000, 15_000, 40*time.Millisecond); got != 7_500_000 {
 		t.Fatalf("normal frame: got %d, want 7500000", got)
 	}
-	if got := pacingRate(2.5, 1_000_000, 100_000, 40*time.Millisecond); got != 2_500_000 {
+	if got := newPacer(pacing(2.5, 40*time.Millisecond)).rate(1_000_000, 100_000, 40*time.Millisecond); got != 2_500_000 {
 		t.Fatalf("fresh keyframe should use target pacing rate: got %d, want 2500000", got)
 	}
-	if got := pacingRate(2.5, 1_000_000, 100_000, 1800*time.Millisecond); got != 4_000_000 {
+	if got := newPacer(pacing(2.5, 40*time.Millisecond)).rate(1_000_000, 100_000, 1800*time.Millisecond); got != 4_000_000 {
 		t.Fatalf("aged keyframe drain rate: %d", got)
 	}
-	if got := pacingRate(2.5, 1_000_000, 1000, 3*time.Second); got != 8_000_000 {
+	if got := newPacer(pacing(2.5, 40*time.Millisecond)).rate(1_000_000, 1000, 3*time.Second); got != 8_000_000 {
 		t.Fatalf("overdue frame must remain bounded: %d", got)
 	}
-	if got := pacingRate(0, 1_000_000, 0, 0); got != 1_100_000 {
+	if got := newPacer(tuning.Default().Pacing).rate(1_000_000, 0, 0); got != 1_100_000 {
 		t.Fatalf("default factor: got %d, want 1100000", got)
 	}
 }
 
 func TestPacerBurstsThenPaces(t *testing.T) {
 	const rate = 7_500_000
-	p := newPacer(2.5, 40*time.Millisecond)
+	p := newPacer(pacing(2.5, 40*time.Millisecond))
 	now := time.Unix(1_700_000_000, 0)
 
 	sent := 0
@@ -214,7 +228,7 @@ func TestPacerBurstsThenPaces(t *testing.T) {
 
 func TestPacerBurstCappedAtMaxBurstSize(t *testing.T) {
 	const rate = 100_000_000
-	p := newPacer(2.5, 40*time.Millisecond)
+	p := newPacer(pacing(2.5, 40*time.Millisecond))
 	now := time.Unix(1_700_000_000, 0)
 	for i := 0; i < 52; i++ {
 		p.onSent(now, 1212, rate)
@@ -223,7 +237,7 @@ func TestPacerBurstCappedAtMaxBurstSize(t *testing.T) {
 		t.Fatalf("expected the 63 KB burst cap to delay the next packet")
 	}
 
-	p2 := newPacer(2.5, -1)
+	p2 := newPacer(pacing(2.5, 0))
 	p2.onSent(now, 1212, rate)
 	if when := p2.nextSendTime(now, rate); when.Equal(now) {
 		t.Fatalf("expected pure pacing to delay the second packet")

@@ -3,6 +3,8 @@ package ivf
 import (
 	"testing"
 	"time"
+
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 )
 
 // feed sends pictures of three layer frames at 25 fps for a duration, checking after each,
@@ -24,11 +26,11 @@ func feed(q *qualityScaler, start time.Time, qps [3]int, d time.Duration) (int, 
 // behind a middling base layer changes nothing, a high base layer scales down.
 func TestQualityScalerWeightsLayerFramesByTime(t *testing.T) {
 	start := time.Unix(0, 0)
-	q := newQualityScaler(start)
+	q := newQualityScaler(start, tuning.Default().Encoder.QualityScaler)
 	if decision, _ := feed(q, start, [3]int{160, 190, 230}, 20*time.Second); decision != 0 {
 		t.Fatalf("decision=%d with a middling base layer", decision)
 	}
-	q = newQualityScaler(start)
+	q = newQualityScaler(start, tuning.Default().Encoder.QualityScaler)
 	// 60 frames take 0.8 s; the decision falls at the 2 s check.
 	decision, after := feed(q, start, [3]int{212, 150, 150}, 10*time.Second)
 	if decision != -1 || after < 1900*time.Millisecond || after > 2100*time.Millisecond {
@@ -41,7 +43,7 @@ func TestQualityScalerWeightsLayerFramesByTime(t *testing.T) {
 
 func TestQualityScalerRaisesResolutionWhenTheSlowAverageIsLow(t *testing.T) {
 	start := time.Unix(0, 0)
-	q := newQualityScaler(start)
+	q := newQualityScaler(start, tuning.Default().Encoder.QualityScaler)
 	if decision, _ := feed(q, start, [3]int{212, 212, 212}, 10*time.Second); decision != -1 {
 		t.Fatalf("decision=%d, want -1", decision)
 	}
@@ -60,7 +62,7 @@ func TestQualityScalerRaisesResolutionWhenTheSlowAverageIsLow(t *testing.T) {
 
 func TestQualityScalerScalesDownOnDroppedPictures(t *testing.T) {
 	start := time.Unix(0, 0)
-	q := newQualityScaler(start)
+	q := newQualityScaler(start, tuning.Default().Encoder.QualityScaler)
 	var decision int
 	for i := range 150 {
 		now := start.Add(time.Duration(i) * 40 * time.Millisecond)
@@ -82,7 +84,7 @@ func TestQualityScalerScalesDownOnDroppedPictures(t *testing.T) {
 // pictures; every picture is then dropped until it refills, and every other one until it
 // passes the water mark.
 func TestFrameDropperFollowsLibvpx(t *testing.T) {
-	var d frameDropper
+	d := frameDropper{p: tuning.Default().Encoder.FrameDropper}
 	const dur = 40 * time.Millisecond
 	drops, firstDrop := 0, -1
 	for i := range 50 {
@@ -105,7 +107,7 @@ func TestFrameDropperFollowsLibvpx(t *testing.T) {
 }
 
 func TestFrameDropperClearsDecimationOnRecovery(t *testing.T) {
-	d := frameDropper{bitsOff: 100, started: true}
+	d := frameDropper{p: tuning.Default().Encoder.FrameDropper, bitsOff: 100, started: true}
 	if d.picture(1000, 0, time.Millisecond) || d.count != 1 {
 		t.Fatal("first low-buffer picture should be sent")
 	}

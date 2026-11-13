@@ -9,15 +9,12 @@ import (
 	"github.com/pion/interceptor/pkg/report"
 	"github.com/pion/interceptor/pkg/twcc"
 	"github.com/pion/rtcp"
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 )
 
-const MinBitrateBps = 100_000
-
 func MaxBitrateFor(contentBps int) int {
-	if contentBps <= 0 {
-		return 50_000_000
-	}
-	return contentBps*3/2 + 10_000
+	_, _, maximum := tuning.Default().BandwidthEstimation.Bounds(contentBps)
+	return maximum
 }
 
 // SenderFactories builds interceptor factories for a sender PeerConnection
@@ -26,11 +23,12 @@ func MaxBitrateFor(contentBps int) int {
 //
 // The chain includes NACK, RTCP reports, TWCC, GCC, and transport-cc
 // header extension injection. Suitable for raw pion PeerConnections.
-func SenderFactories(initialBitrateBps, maxBitrateBps int, padding ...*Padding) ([]interceptor.Factory, func() int, error) {
+func SenderFactories(t *tuning.WebRTC, initialBitrateBps, maxBitrateBps int, padding ...*Padding) ([]interceptor.Factory, func() int, error) {
+	t = tuning.OrDefault(t)
 	var targetBitrate atomic.Int64
 	targetBitrate.Store(int64(initialBitrateBps))
 
-	nackGen, err := nack.NewGeneratorInterceptor(nack.GeneratorMaxNacksPerPacket(10))
+	nackGen, err := nack.NewGeneratorInterceptor(nack.GeneratorMaxNacksPerPacket(uint16(t.Retransmission.MaxNacksPerPacket)))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -54,7 +52,7 @@ func SenderFactories(initialBitrateBps, maxBitrateBps int, padding ...*Padding) 
 	}
 
 	gccFactory, err := cc.NewInterceptor(func() (cc.BandwidthEstimator, error) {
-		estimator, err := NewBandwidthEstimator(initialBitrateBps, maxBitrateBps)
+		estimator, err := NewTunedBandwidthEstimator(t, initialBitrateBps, maxBitrateBps)
 		if err == nil && len(padding) > 0 {
 			estimator.PadThrough(padding[0])
 		}
