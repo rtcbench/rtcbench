@@ -1,7 +1,6 @@
 package vp9
 
 import (
-	"math/rand/v2"
 	"slices"
 )
 
@@ -50,7 +49,7 @@ type LayerFrame struct {
 }
 
 func NewL3T3Frames() *L3T3Frames {
-	f := &L3T3Frames{frameID: int64(rand.N(1 << 16)), activeLayers: 3, lastActive: 1<<9 - 1, activeChains: 0b111}
+	f := &L3T3Frames{frameID: 1, activeLayers: 3, lastActive: 1<<9 - 1, activeChains: 0b111}
 	for i := range f.buffers {
 		f.buffers[i].frameID = -1
 	}
@@ -177,6 +176,10 @@ func (f *L3T3Frames) startPicture(tid int, key bool) {
 }
 
 func (f *L3T3Frames) dti(dtSID, dtTID, sid, tid int, keyframe bool) DecodeTargetIndication {
+	return fullSVCIndication(dtSID, dtTID, sid, tid, keyframe || f.pattern == patternKey)
+}
+
+func fullSVCIndication(dtSID, dtTID, sid, tid int, keyPicture bool) DecodeTargetIndication {
 	switch {
 	case dtSID < sid || dtTID < tid:
 		return DTINotPresent
@@ -186,10 +189,19 @@ func (f *L3T3Frames) dti(dtSID, dtTID, sid, tid int, keyframe bool) DecodeTarget
 		return DTIDiscardable
 	case dtSID == sid:
 		return DTISwitch
-	case keyframe || f.pattern == patternKey:
+	case keyPicture:
 		return DTISwitch
 	}
 	return DTIRequired
+}
+
+func temporalUpSwitch(sid, tid, temporalLayers int) bool {
+	for t := tid + 1; t < temporalLayers; t++ {
+		if fullSVCIndication(sid, t, sid, tid, false) != DTISwitch {
+			return false
+		}
+	}
+	return true
 }
 
 // dependencies is FrameDependenciesCalculator::FromBuffersUsage: the frames in the

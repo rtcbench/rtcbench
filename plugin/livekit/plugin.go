@@ -162,6 +162,7 @@ type participant struct {
 
 	keyframeRequested atomic.Bool
 	padding           gcc.Padding
+	descriptor        vp9.DescriptorLink
 }
 
 func (p *participant) JoinRoom(ctx context.Context, req *rtcbench.JoinRequest) error {
@@ -184,11 +185,11 @@ func (p *participant) JoinRoom(ctx context.Context, req *rtcbench.JoinRequest) e
 	)
 	switch p.role {
 	case rtcbench.Sender:
-		room, getTargetBitrate, err = p.plugin.connectSenderRoom(ctx, p.log, req.RoomID, p.userID, p.impairment, &p.keyframeRequested, &p.padding)
+		room, getTargetBitrate, err = p.plugin.connectSenderRoom(ctx, p.log, req.RoomID, p.userID, p.impairment, &p.keyframeRequested, &p.padding, &p.descriptor)
 	case rtcbench.Viewer:
 		room, err = p.plugin.joinViewer(ctx, p.log, req.RoomID, p.userID, p.impairment)
 	case rtcbench.Both:
-		room, getTargetBitrate, err = p.plugin.connectBothRoom(ctx, p.log, req.RoomID, p.userID, p.impairment, &p.keyframeRequested, &p.padding)
+		room, getTargetBitrate, err = p.plugin.connectBothRoom(ctx, p.log, req.RoomID, p.userID, p.impairment, &p.keyframeRequested, &p.padding, &p.descriptor)
 	default:
 		return rtcbench.ErrUnsupportedRole
 	}
@@ -264,7 +265,7 @@ func (p *participant) PublishVideo(ctx context.Context, req *rtcbench.PublishVid
 	getTargetBitrate := p.getTargetBitrate
 	p.mu.Unlock()
 
-	trackID, cancel, err := p.plugin.publishVideo(ctx, p.log, room, getTargetBitrate, &p.keyframeRequested, &p.padding)
+	trackID, cancel, err := p.plugin.publishVideo(ctx, p.log, room, getTargetBitrate, &p.keyframeRequested, &p.padding, &p.descriptor)
 	if err != nil {
 		if cancel != nil {
 			cancel()
@@ -308,7 +309,14 @@ func (p *participant) UnpublishVideo(ctx context.Context, req *rtcbench.Unpublis
 	return room.LocalParticipant.UnpublishTrack(trackID)
 }
 
-func (p *Plugin) connectSenderRoom(ctx context.Context, l *log.Logger, roomID, userID string, impairment *pionutil.ImpairmentBinding, keyframeRequested *atomic.Bool, padding *gcc.Padding) (*lksdk.Room, func() int, error) {
+func (p *Plugin) dependencyDescriptor(cfg ivf.SVCConfig, link *vp9.DescriptorLink) (interceptor.Factory, lksdk.ConnectOption) {
+	if !p.tuning.Layers.DependencyDescriptor || cfg.NumSpatialLayers != 3 || cfg.NumTemporalLayers != 3 {
+		return nil, nil
+	}
+	return vp9.DependencyDescriptorFactory{Widths: cfg.Widths, Heights: cfg.Heights, Link: link}, lksdk.WithDependencyDescriptor()
+}
+
+func (p *Plugin) connectSenderRoom(ctx context.Context, l *log.Logger, roomID, userID string, impairment *pionutil.ImpairmentBinding, keyframeRequested *atomic.Bool, padding *gcc.Padding, descriptor *vp9.DescriptorLink) (*lksdk.Room, func() int, error) {
 	// Resolve SVC before connecting so we know whether to add GCC interceptors.
 	svc := ivf.ResolveSVC(p.cameras.Paths(), p.svcConfig.Mode, p.svcConfig.SpatialLayers, p.svcConfig.TemporalLayers, ivf.DefaultSVCTargetBitrateBps)
 
@@ -328,11 +336,11 @@ func (p *Plugin) connectSenderRoom(ctx context.Context, l *log.Logger, roomID, u
 			return nil, nil, fmt.Errorf("%w: build interceptors: %v", rtcbench.ErrCannotJoinRoom, err)
 		}
 		getTargetBitrate = getBitrate
-		if p.tuning.Layers.DependencyDescriptor && svc.Config.NumSpatialLayers == 3 && svc.Config.NumTemporalLayers == 3 {
+		if factory, option := p.dependencyDescriptor(svc.Config, descriptor); factory != nil {
 			// Above the estimator, so its padding copies carry the descriptor too. Offered only
 			// with it: LiveKit drops packets without one once a publisher negotiates it.
-			interceptors = append(interceptors, vp9.DependencyDescriptorFactory{Widths: svc.Config.Widths, Heights: svc.Config.Heights})
-			connectOpts = append(connectOpts, lksdk.WithDependencyDescriptor())
+			interceptors = append(interceptors, factory)
+			connectOpts = append(connectOpts, option)
 		}
 		interceptors = append(interceptors, gcc.KeyframeRequestInterceptor{Requested: keyframeRequested})
 		connectOpts = append(connectOpts, lksdk.WithInterceptors(interceptors), lksdk.WithIncludeDefaultInterceptors(true))
@@ -356,7 +364,7 @@ func (p *Plugin) connectSenderRoom(ctx context.Context, l *log.Logger, roomID, u
 	return room, getTargetBitrate, nil
 }
 
-func (p *Plugin) publishVideo(ctx context.Context, l *log.Logger, room *lksdk.Room, getTargetBitrate func() int, keyframeRequested *atomic.Bool, padding *gcc.Padding) (string, context.CancelFunc, error) {
+func (p *Plugin) publishVideo(ctx context.Context, l *log.Logger, room *lksdk.Room, getTargetBitrate func() int, keyframeRequested *atomic.Bool, padding *gcc.Padding, descriptor *vp9.DescriptorLink) (string, context.CancelFunc, error) {
 	if p.cameras == nil {
 		return "", nil, fmt.Errorf("%w: no IVF files configured for sender", rtcbench.ErrCannotJoinRoom)
 	}
@@ -369,6 +377,7 @@ func (p *Plugin) publishVideo(ctx context.Context, l *log.Logger, room *lksdk.Ro
 			return "", nil, fmt.Errorf("%w: %v", rtcbench.ErrCannotJoinRoom, err)
 		}
 		svc.Config.SendCounts = padding.SendCounts
+		svc.Config.Extensions.DependencyDescriptor = descriptor
 	}
 	svc.Config.PaddingBitrateBps = ivf.PadUpToBitrate(svc.Config)
 	svc.Config.Pad = padding.Pad
@@ -534,7 +543,7 @@ func (p *Plugin) joinViewer(ctx context.Context, l *log.Logger, roomID, userID s
 // and is set up to publish its own video (send side, identical to a sender).
 // The actual publish happens later via PublishVideo; here we resolve SVC and,
 // when enabled, attach the GCC interceptor chain that drives adaptive bitrate.
-func (p *Plugin) connectBothRoom(ctx context.Context, l *log.Logger, roomID, userID string, impairment *pionutil.ImpairmentBinding, keyframeRequested *atomic.Bool, padding *gcc.Padding) (*lksdk.Room, func() int, error) {
+func (p *Plugin) connectBothRoom(ctx context.Context, l *log.Logger, roomID, userID string, impairment *pionutil.ImpairmentBinding, keyframeRequested *atomic.Bool, padding *gcc.Padding, descriptor *vp9.DescriptorLink) (*lksdk.Room, func() int, error) {
 	// Receive side: auto-subscribe stays enabled (unless maxSubscriptions caps it).
 	cb, connectOpts := p.buildSubscribeWiring(l, roomID, userID)
 
@@ -553,11 +562,11 @@ func (p *Plugin) connectBothRoom(ctx context.Context, l *log.Logger, roomID, use
 			return nil, nil, fmt.Errorf("%w: build interceptors: %v", rtcbench.ErrCannotJoinRoom, err)
 		}
 		getTargetBitrate = getBitrate
-		if p.tuning.Layers.DependencyDescriptor && svc.Config.NumSpatialLayers == 3 && svc.Config.NumTemporalLayers == 3 {
+		if factory, option := p.dependencyDescriptor(svc.Config, descriptor); factory != nil {
 			// Above the estimator, so its padding copies carry the descriptor too. Offered only
 			// with it: LiveKit drops packets without one once a publisher negotiates it.
-			interceptors = append(interceptors, vp9.DependencyDescriptorFactory{Widths: svc.Config.Widths, Heights: svc.Config.Heights})
-			connectOpts = append(connectOpts, lksdk.WithDependencyDescriptor())
+			interceptors = append(interceptors, factory)
+			connectOpts = append(connectOpts, option)
 		}
 		interceptors = append(interceptors, gcc.KeyframeRequestInterceptor{Requested: keyframeRequested})
 		connectOpts = append(connectOpts, lksdk.WithInterceptors(interceptors), lksdk.WithIncludeDefaultInterceptors(true))

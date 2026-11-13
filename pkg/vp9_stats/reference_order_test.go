@@ -1,8 +1,11 @@
 package vp9_stats
 
 import (
-	"github.com/rtcbench/rtcbench/pkg/vp9"
 	"testing"
+	"time"
+
+	"github.com/rtcbench/rtcbench/pkg/tuning"
+	"github.com/rtcbench/rtcbench/pkg/vp9"
 )
 
 func TestFlexibleLateReferencePictures(t *testing.T) {
@@ -99,23 +102,38 @@ func TestFlexiblePendingBoundsAndReadyEscape(t *testing.T) {
 			t.Fatalf("escape key=%v complete=%d lost=%d pending=%d", keyEscape, stats.framesComplete, stats.framesLost, len(stats.pending))
 		}
 	}
-	stats := NewFrameStatistics(128)
-	var seq uint16
-	flexibleFeed(stats, &seq, 0, 0, 15, 0, flexibleTestLayer{})
-	for pid := uint16(1); pid <= 33; pid++ {
-		desc := vp9.PayloadDescriptor{I: 1, M: 1, F: 1, L: 1, P: 1, B: 1, E: 1, PictureID: pid, NumRefs: 1, PDiff: [3]uint8{127}}
-		stats.AcceptPacket(1000+int64(pid), seq, 1000+uint32(pid)*3600, 100, &desc, true)
-		seq++
-	}
-	if len(stats.pending) != 32 || stats.framesLost != 1 {
-		t.Fatalf("pending=%d lost=%d", len(stats.pending), stats.framesLost)
-	}
-	stats.Tick(201001)
-	if stats.framesLost != 1 {
-		t.Fatal("expired before200ms")
-	}
-	stats.Tick(201002)
-	if stats.framesLost != 2 {
-		t.Fatal("did not expire at200ms")
+	for _, tuned := range []bool{false, true} {
+		r := tuning.Default().Receiver
+		if tuned {
+			r.ReorderHold, r.MaxPendingPictures = 200*time.Millisecond, 32
+		}
+		stats := NewTunedFrameStatistics(128, r)
+		var seq uint16
+		flexibleFeed(stats, &seq, 0, 0, 15, 0, flexibleTestLayer{})
+		for k := uint16(1); k <= 33; k++ {
+			desc := vp9.PayloadDescriptor{I: 1, M: 1, F: 1, L: 1, P: 1, B: 1, E: 1, PictureID: 2 * k, NumRefs: 1, PDiff: [3]uint8{1}}
+			stats.AcceptPacket(1000+int64(k), seq, 1000+uint32(k)*3600, 100, &desc, true)
+			seq++
+		}
+		if !tuned {
+			for now := int64(201002); now <= 10_001_002; now += 200_000 {
+				stats.Tick(now)
+			}
+			if len(stats.pending) != 33 || stats.framesLost != 0 {
+				t.Fatalf("default hold: pending=%d lost=%d", len(stats.pending), stats.framesLost)
+			}
+			continue
+		}
+		if len(stats.pending) != 32 || stats.framesLost != 1 {
+			t.Fatalf("pending=%d lost=%d", len(stats.pending), stats.framesLost)
+		}
+		stats.Tick(201001)
+		if stats.framesLost != 1 {
+			t.Fatal("expired before 200ms")
+		}
+		stats.Tick(201002)
+		if stats.framesLost != 2 {
+			t.Fatal("did not expire at 200ms")
+		}
 	}
 }

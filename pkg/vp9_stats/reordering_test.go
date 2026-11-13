@@ -34,8 +34,8 @@ func TestFrameCompletenessAfterReordering(t *testing.T) {
 			for i, seq := range tc.seq {
 				stats.AcceptPacket(int64(100000+i), seq, 9000, 1000, framePacket(int(uint16(seq-first)), 4), seq == first+3)
 			}
-			stats.AcceptPacket(400000, 100, 12000, 1000, framePacket(0, 2), false)
-			if stats.framesLost != tc.lost || stats.framesComplete != 1-tc.lost {
+			stats.AcceptPacket(400000, 100, 12000, 1000, framePacket(0, 1), true)
+			if stats.framesLost != tc.lost || stats.framesComplete != 2-tc.lost {
 				t.Fatalf("complete=%d lost=%d; want lost=%d", stats.framesComplete, stats.framesLost, tc.lost)
 			}
 		})

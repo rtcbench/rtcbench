@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/bits"
 
 	"github.com/rtcbench/rtcbench/pkg/tuning"
 	"github.com/rtcbench/rtcbench/pkg/vp9"
@@ -30,6 +31,12 @@ const (
 	DefaultIntervalUS = int64(1_000_000)
 )
 
+const (
+	pictureWaiting = iota
+	pictureDecodable
+	pictureDead
+)
+
 type pendingLayer struct {
 	beginSeq   uint16
 	endSeq     uint16
@@ -37,6 +44,7 @@ type pendingLayer struct {
 	hasEnd     bool
 	predicted  bool
 	interLayer bool
+	marker     bool
 	numRefs    uint8
 	refs       [3]uint8
 	received   sequenceSet
@@ -44,11 +52,10 @@ type pendingLayer struct {
 
 type pendingPicture struct {
 	rtpTimestamp uint32
+	firstSeq     uint16
 	lastSeq      uint16
 	lastArrival  int64
 	tid          uint8
-	key          bool
-	marker       bool
 	maxSID       uint8
 	flexible     bool
 	hasPictureID bool
@@ -119,20 +126,28 @@ type FrameStatistics struct {
 	finalizedTimestamp  uint32
 	hasFinalizedPicture bool
 	nextSeq             uint16
-	hasAssembledNonKey  bool
-	lastDecodable       int64
-	lastKeyframeRequest int64
-	hasKeyframeRequest  bool
+	blocked             bool
+	blockedHead         uint32
+	framesChanged       bool
+	hasAssembledFrame   bool
+	keyframeDeadline    int64
 	lastPacketArrival   int64
+	lastKeyPacket       int64
+	keyTimestamp        uint32
+	hasKeyPacket        bool
 
 	// Tracks descriptor reference continuity, not decoding or presentation.
-	spatialReady [vp9.MaxSSLayers]bool
-	hasTL0       bool
-	lastTL0      uint8
-	flexHistory  [128]referencePicture
-	flexID       int64
-	flexRawID    uint16
-	hasFlexID    bool
+	tl0Ready    uint8
+	prevReady   uint8
+	prevPID     uint16
+	prevPIDMask uint16
+	hasPrevPID  bool
+	hasTL0      bool
+	lastTL0     uint8
+	flexHistory [128]referencePicture
+	flexID      int64
+	flexRawID   uint16
+	hasFlexID   bool
 
 	// frameComplete tracks whether each finalized frame (by RTP timestamp) was complete
 	frameComplete map[uint32]bool
@@ -318,45 +333,70 @@ func (stats *FrameStatistics) SetOnFrameLost(fn func(nowNano int64)) {
 	stats.onFrameLost = fn
 }
 
-func (stats *FrameStatistics) RecordPacketArrival(nowUS int64) {
-	stats.lastPacketArrival = nowUS
-}
-
 // AcceptPacket updates the stat tracker with information about the newly arrived VP9 RTP packet.
 func (stats *FrameStatistics) AcceptPacket(clientReadTime int64, seqNo uint16, rtpTimestamp uint32, nBytes int, payloadDesc *vp9.PayloadDescriptor, marker bool) {
-	spatialID := payloadDesc.SID
-	temporalID := payloadDesc.TID
+	stats.acceptPacket(clientReadTime, seqNo, rtpTimestamp, nBytes, payloadDesc, marker, false)
+}
 
-	if spatialID > maxLayerSpatialID || temporalID > maxLayerTemporalID {
-		stats.skipInvalidPackets++
+func (stats *FrameStatistics) AcceptRecoveredPacket(clientReadTime int64, seqNo uint16, rtpTimestamp uint32, nBytes int, payloadDesc *vp9.PayloadDescriptor, marker bool) {
+	stats.acceptPacket(clientReadTime, seqNo, rtpTimestamp, nBytes, payloadDesc, marker, true)
+}
+
+func (stats *FrameStatistics) AcceptBytes(clientReadTime int64, nBytes int) {
+	if nBytes <= 0 {
 		return
 	}
+	stats.addBytes(clientReadTime, nBytes)
+	stats.updateInterval(clientReadTime)
+}
 
+func (stats *FrameStatistics) addBytes(clientReadTime int64, nBytes int) {
 	stats.sample.TotalBytes += int64(nBytes)
 	if stats.sample.FirstPacketClientReadTime == 0 {
 		stats.sample.FirstPacketClientReadTime = clientReadTime
 	}
 	stats.sample.LastPacketClientReadTime = clientReadTime
-	stats.RecordPacketArrival(clientReadTime)
 	if stats.intervalStart == 0 && stats.intervalBytes == 0 {
 		stats.intervalStart = clientReadTime
 	}
 	stats.intervalBytes += int64(nBytes)
+}
+
+func (stats *FrameStatistics) acceptPacket(clientReadTime int64, seqNo uint16, rtpTimestamp uint32, nBytes int, payloadDesc *vp9.PayloadDescriptor, marker, recovered bool) {
+	spatialID := payloadDesc.SID
+	temporalID := payloadDesc.TID
+
+	if !recovered {
+		stats.lastPacketArrival = clientReadTime
+		if (payloadDesc.P == 0 && payloadDesc.DBit == 0) || (stats.hasKeyPacket && rtpTimestamp == stats.keyTimestamp) {
+			stats.keyTimestamp, stats.lastKeyPacket, stats.hasKeyPacket = rtpTimestamp, clientReadTime, true
+		}
+	}
+	stats.addBytes(clientReadTime, nBytes)
+
+	if spatialID > maxLayerSpatialID || temporalID > maxLayerTemporalID {
+		stats.skipInvalidPackets++
+		stats.updateInterval(clientReadTime)
+		return
+	}
 
 	if stats.pending[rtpTimestamp] == nil && stats.hasFinalizedPicture && int32(rtpTimestamp-stats.finalizedTimestamp) <= 0 {
 		stats.updateInterval(clientReadTime)
 		return
 	}
-	if !stats.hasInOrderPacket {
-		stats.lastDecodable = clientReadTime
+	if !recovered && !stats.hasInOrderPacket {
+		stats.keyframeDeadline = clientReadTime + stats.keyframeStartupUS
 	}
 
 	if payloadDesc.SSResolutionPresent != 0 {
 		stats.updateLayerResolutions(payloadDesc)
 	}
 
-	stats.updateOrderAndJitter(clientReadTime, seqNo, rtpTimestamp)
+	if !recovered {
+		stats.updateOrderAndJitter(clientReadTime, seqNo, rtpTimestamp)
+	}
 
+	stats.framesChanged = false
 	stats.trackPicture(clientReadTime, seqNo, rtpTimestamp, payloadDesc, marker)
 	stats.finalizePictures(clientReadTime, &rtpTimestamp)
 	stats.requestKeyframe(clientReadTime)
@@ -452,26 +492,24 @@ func (stats *FrameStatistics) Tick(nowUS int64) {
 }
 
 func (stats *FrameStatistics) requestKeyframe(nowUS int64) {
+	if !stats.hasInOrderPacket || nowUS < stats.keyframeDeadline {
+		return
+	}
+	period := stats.keyframeStallUS
+	if stats.framesComplete == 0 {
+		period = stats.keyframeRetryUS
+	}
+	if period > 0 {
+		stats.keyframeDeadline += ((nowUS-stats.keyframeDeadline)/period + 1) * period
+	} else {
+		stats.keyframeDeadline = nowUS
+	}
 	if stats.onFrameLost == nil || nowUS-stats.lastPacketArrival >= stats.inactivityUS {
 		return
 	}
-	keyframeWait := stats.keyframeStallUS
-	if stats.framesComplete == 0 {
-		keyframeWait = stats.keyframeStartupUS
-	}
-	if nowUS-stats.lastDecodable < keyframeWait && (stats.framesComplete != 0 || !stats.hasAssembledNonKey) {
+	if stats.hasKeyPacket && nowUS-stats.lastKeyPacket < stats.keyframeStartupUS {
 		return
 	}
-	if stats.hasKeyframeRequest && nowUS-stats.lastKeyframeRequest < stats.keyframeRetryUS {
-		return
-	}
-	for _, picture := range stats.pending {
-		if picture.key && nowUS-picture.lastArrival < keyframeWait {
-			return
-		}
-	}
-	stats.lastKeyframeRequest = nowUS
-	stats.hasKeyframeRequest = true
 	stats.onFrameLost(nowUS * 1000)
 }
 
@@ -556,7 +594,7 @@ func (stats *FrameStatistics) trackPicture(clientReadTime int64, seqNo uint16, r
 		mask = 32767
 	}
 	if picture == nil {
-		picture = &pendingPicture{rtpTimestamp: rtpTimestamp, lastSeq: seqNo, tid: desc.TID,
+		picture = &pendingPicture{rtpTimestamp: rtpTimestamp, firstSeq: seqNo, lastSeq: seqNo, tid: desc.TID,
 			flexible: desc.F != 0, hasPictureID: desc.I != 0, pictureID: desc.PictureID, pictureMask: mask,
 			widths: stats.layerWidth, heights: stats.layerHeight}
 		stats.pending[rtpTimestamp] = picture
@@ -578,13 +616,15 @@ func (stats *FrameStatistics) trackPicture(clientReadTime int64, seqNo uint16, r
 	if int16(seqNo-picture.lastSeq) > 0 {
 		picture.lastSeq = seqNo
 	}
+	if int16(seqNo-picture.firstSeq) < 0 {
+		picture.firstSeq = seqNo
+	}
 	if desc.L != 0 {
 		picture.tid = desc.TID
 		if desc.F == 0 {
 			picture.hasTL0, picture.tl0 = true, desc.TL0PicIdx
 		}
 	}
-	picture.marker = picture.marker || marker
 	if desc.SID > picture.maxSID {
 		picture.maxSID = desc.SID
 	}
@@ -592,186 +632,247 @@ func (stats *FrameStatistics) trackPicture(clientReadTime int64, seqNo uint16, r
 	if !layer.received.add(seqNo) {
 		return
 	}
+	wasAssembled := layer.assembled()
+	stats.framesChanged = wasAssembled && marker && !layer.marker
+	layer.marker = layer.marker || marker
 	if desc.B != 0 {
 		layer.beginSeq = seqNo
 		layer.hasBegin = true
 		layer.predicted = desc.P != 0
 		layer.interLayer = desc.DBit != 0
 		layer.numRefs, layer.refs = desc.NumRefs, desc.PDiff
-		if desc.SID == 0 {
-			picture.key = desc.P == 0
-		}
 	}
 	if desc.E != 0 {
 		layer.endSeq = seqNo
 		layer.hasEnd = true
 	}
+	if wasAssembled || !layer.assembled() {
+		return
+	}
+	stats.framesChanged = true
+	if !stats.hasAssembledFrame {
+		stats.hasAssembledFrame = true
+		if (layer.predicted || layer.interLayer) && stats.onFrameLost != nil {
+			stats.onFrameLost(clientReadTime * 1000)
+		}
+	}
 }
 
-func (picture *pendingPicture) decodableSID() int {
-	sid := -1
+func (layer *pendingLayer) assembled() bool {
+	return layer.hasBegin && layer.hasEnd && layer.received.len() == int(uint16(layer.endSeq-layer.beginSeq))+1
+}
+
+func (picture *pendingPicture) frames() (present uint8, top int) {
 	for i := 0; i <= int(picture.maxSID); i++ {
 		layer := &picture.layers[i]
-		if !layer.hasBegin || !layer.hasEnd || layer.received.len() != int(uint16(layer.endSeq-layer.beginSeq))+1 {
-			break
+		if !layer.assembled() {
+			continue
 		}
-		if i > 0 && layer.beginSeq != picture.layers[i-1].endSeq+1 {
-			break
+		present |= 1 << uint(i)
+		if layer.marker {
+			return present, i
 		}
-		sid = i
 	}
-	return sid
+	return present, -1
+}
+
+func (stats *FrameStatistics) evaluate(picture *pendingPicture) (int, uint8) {
+	present, top := picture.frames()
+	var (
+		refReady uint8
+		refState int
+		id       int64
+		reset    bool
+	)
+	if !picture.flexible {
+		refReady, refState = stats.nonFlexibleReference(picture)
+	} else if picture.invalidRefs || !picture.hasPictureID {
+		return pictureDead, 0
+	} else {
+		id, reset = stats.flexibleID(picture)
+	}
+	waiting, dead := top < 0, false
+	for i := 0; i < vp9.MaxSSLayers && present>>uint(i) != 0; i++ {
+		if present&(1<<uint(i)) == 0 {
+			continue
+		}
+		layer := &picture.layers[i]
+		if layer.interLayer {
+			if i == 0 {
+				dead = true
+			} else if present&(1<<uint(i-1)) == 0 {
+				waiting = true
+			}
+		}
+		if !layer.predicted {
+			continue
+		}
+		if !picture.flexible {
+			switch {
+			case refState == pictureWaiting:
+				waiting = true
+			case refState == pictureDead || refReady&(1<<uint(i)) == 0:
+				dead = true
+			}
+			continue
+		}
+		if reset || layer.numRefs == 0 || layer.numRefs > 3 {
+			dead = true
+			continue
+		}
+		for j, diff := range layer.refs[:layer.numRefs] {
+			duplicate := diff == 0
+			for _, previous := range layer.refs[:j] {
+				duplicate = duplicate || previous == diff
+			}
+			refID := id - int64(diff)
+			ref := stats.flexHistory[uint64(refID)&127]
+			switch {
+			case duplicate:
+				dead = true
+			case refID > stats.flexID:
+				waiting = true
+			case ref.id != refID || ref.ready&(1<<uint(i)) == 0:
+				dead = true
+			}
+		}
+	}
+	switch {
+	case dead:
+		return pictureDead, 0
+	case waiting:
+		return pictureWaiting, 0
+	}
+	return pictureDecodable, present
+}
+
+func (stats *FrameStatistics) nonFlexibleReference(picture *pendingPicture) (uint8, int) {
+	if picture.hasTL0 && picture.tid <= 1 {
+		if !stats.hasTL0 {
+			return 0, pictureDead
+		}
+		expected := stats.lastTL0
+		if picture.tid == 0 {
+			expected++
+		}
+		switch diff := int8(picture.tl0 - expected); {
+		case diff == 0:
+			return stats.tl0Ready, pictureDecodable
+		case diff > 0:
+			return 0, pictureWaiting
+		}
+		return 0, pictureDead
+	}
+	if picture.hasTL0 && stats.hasTL0 && picture.tl0 != stats.lastTL0 {
+		if int8(picture.tl0-stats.lastTL0) > 0 {
+			return 0, pictureWaiting
+		}
+		return 0, pictureDead
+	}
+	if !stats.hasFinalizedPicture {
+		return 0, pictureDead
+	}
+	gap := picture.firstSeq != stats.nextSeq
+	if picture.hasPictureID && stats.hasPrevPID && picture.pictureMask == stats.prevPIDMask {
+		gap = (picture.pictureID-stats.prevPID)&picture.pictureMask != 1
+	}
+	if gap {
+		return 0, pictureWaiting
+	}
+	return stats.prevReady, pictureDecodable
+}
+
+func (stats *FrameStatistics) flexibleID(picture *pendingPicture) (int64, bool) {
+	delta := (picture.pictureID - (stats.flexRawID & picture.pictureMask)) & picture.pictureMask
+	reset := !stats.hasFlexID || delta == 0 || picture.invalidRefs || !picture.hasPictureID
+	if reset {
+		return int64(picture.pictureID), true
+	}
+	return stats.flexID + int64(delta), false
+}
+
+func (stats *FrameStatistics) laterDecodable(head *pendingPicture, incomingTimestamp *uint32) int {
+	if stats.blocked && stats.blockedHead == head.rtpTimestamp {
+		if incomingTimestamp == nil || *incomingTimestamp == head.rtpTimestamp || !stats.framesChanged {
+			return 0
+		}
+		if state, _ := stats.evaluate(stats.pending[*incomingTimestamp]); state != pictureDecodable {
+			return 0
+		}
+	}
+	for i, timestamp := range stats.pendingOrder[1:] {
+		if state, _ := stats.evaluate(stats.pending[timestamp]); state == pictureDecodable {
+			return i + 1
+		}
+	}
+	stats.blocked, stats.blockedHead = true, head.rtpTimestamp
+	return 0
 }
 
 func (stats *FrameStatistics) finalizePictures(now int64, incomingTimestamp *uint32) {
-	if stats.framesComplete == 0 && !stats.hasAssembledNonKey {
-		for i, timestamp := range stats.pendingOrder {
-			picture := stats.pending[timestamp]
-			if !picture.key && (picture.marker || i+1 < len(stats.pendingOrder)) && picture.decodableSID() == int(picture.maxSID) {
-				stats.hasAssembledNonKey = true
-				break
-			}
-		}
-	}
 	for len(stats.pendingOrder) > 0 {
 		picture := stats.pending[stats.pendingOrder[0]]
-		sid := picture.decodableSID()
-		complete := sid == int(picture.maxSID)
-		newer := len(stats.pendingOrder) > 1
-		hold := len(stats.pendingOrder) <= stats.maxPending && now-picture.lastArrival < stats.holdUS
-		if picture.flexible {
-			reference, reset := stats.flexibleReference(picture, sid, complete)
-			if reference.ready == 0 && hold {
-				canAdvance := false
-				for _, timestamp := range stats.pendingOrder[1:] {
-					later := stats.pending[timestamp]
-					laterSID := later.decodableSID()
-					if !later.marker || laterSID != int(later.maxSID) {
-						continue
-					}
-					if later.flexible {
-						ready, _ := stats.flexibleReference(later, laterSID, true)
-						canAdvance = ready.ready != 0
-					} else {
-						canAdvance = later.key
-					}
-					if canAdvance {
-						break
-					}
-				}
-				if !canAdvance {
-					break
-				}
-			}
-			if reset {
-				stats.flexHistory = [128]referencePicture{}
-			}
-			stats.flexID, stats.flexRawID = reference.id, picture.pictureID
-			stats.hasFlexID = !picture.invalidRefs && picture.hasPictureID
-			stats.flexHistory[uint64(reference.id)&127] = reference
-			for i := range stats.spatialReady {
-				stats.spatialReady[i] = reference.ready&(1<<uint(i)) != 0
-			}
-			if reference.ready == 0 {
-				sid = -1
-			}
-		} else {
-			gap := stats.hasFinalizedPicture && !picture.key && picture.layers[0].beginSeq != stats.nextSeq
-			if hold && (!complete || gap || (!picture.marker && !newer)) {
-				break
-			}
-			stats.hasFlexID = false
-			if picture.key {
-				stats.spatialReady = [vp9.MaxSSLayers]bool{}
-				stats.hasTL0 = false
-			}
-			if picture.hasTL0 {
-				expected := stats.lastTL0
-				if picture.tid == 0 {
-					expected++
-				}
-				if stats.hasTL0 && picture.tl0 != expected {
-					stats.spatialReady = [vp9.MaxSSLayers]bool{}
-				}
-				if picture.tid == 0 {
-					stats.hasTL0, stats.lastTL0 = true, picture.tl0
-				}
-			}
-			for i := range stats.spatialReady {
-				if picture.tid == 0 && i > sid {
-					stats.spatialReady[i] = false
-				}
-				if complete && i <= sid && !picture.layers[i].predicted && (i == 0 || stats.spatialReady[i-1]) {
-					stats.spatialReady[i] = true
-				}
-			}
-			for i := 0; i <= sid; i++ {
-				if !stats.spatialReady[i] {
-					sid = i - 1
-					break
-				}
-			}
+		state, ready := pictureWaiting, uint8(0)
+		if !stats.blocked || stats.blockedHead != picture.rtpTimestamp || (incomingTimestamp != nil && *incomingTimestamp == picture.rtpTimestamp) {
+			state, ready = stats.evaluate(picture)
 		}
-
-		decodable := sid >= 0
-		if !stats.initialized || stats.rtpTimestamps[picture.rtpTimestamp] > 0 || (incomingTimestamp != nil && picture.rtpTimestamp == *incomingTimestamp) {
-			stats.frameComplete[picture.rtpTimestamp] = decodable
-		}
-		if decodable {
-			stats.framesComplete++
-			stats.intervalFrames++
-			stats.lastDecodable = now
-			stats.lastFrameSID = uint8(sid)
-			stats.frameWidth = picture.widths[sid]
-			stats.frameHeight = picture.heights[sid]
-			if stats.initialized && stats.rtpTimestamps[picture.rtpTimestamp] > 0 {
-				stats.uniqueCompleteFrames++
+		if state == pictureWaiting && len(stats.pendingOrder) <= stats.maxPending && (stats.holdUS == 0 || now-picture.lastArrival < stats.holdUS) {
+			later := stats.laterDecodable(picture, incomingTimestamp)
+			if later == 0 {
+				return
 			}
-		} else {
-			stats.framesLost++
+			for ; later > 0; later-- {
+				stats.finalize(now, stats.pending[stats.pendingOrder[0]], 0, incomingTimestamp)
+			}
+			continue
 		}
-		stats.finalizedTimestamp, stats.hasFinalizedPicture = picture.rtpTimestamp, true
-		stats.nextSeq = picture.lastSeq + 1
-		delete(stats.pending, picture.rtpTimestamp)
-		copy(stats.pendingOrder, stats.pendingOrder[1:])
-		stats.pendingOrder = stats.pendingOrder[:len(stats.pendingOrder)-1]
+		stats.finalize(now, picture, ready, incomingTimestamp)
 	}
 }
 
-// Infers continuity of complete marked units within one PictureID epoch, not decoding.
-func (stats *FrameStatistics) flexibleReference(picture *pendingPicture, assembledSID int, complete bool) (referencePicture, bool) {
-	delta := (picture.pictureID - (stats.flexRawID & picture.pictureMask)) & picture.pictureMask
-	reset := !stats.hasFlexID || picture.key || delta == 0 || picture.invalidRefs || !picture.hasPictureID
-	id := int64(picture.pictureID)
-	if !reset {
-		id = stats.flexID + int64(delta)
-	}
-	if picture.invalidRefs || !picture.hasPictureID {
-		return referencePicture{id: id}, reset
-	}
-	var ready uint8
-	for i := 0; i <= assembledSID; i++ {
-		layer := &picture.layers[i]
-		valid := complete && picture.marker && (!layer.interLayer || (i > 0 && ready&(1<<uint(i-1)) != 0))
-		if layer.predicted {
-			valid = valid && !reset && layer.numRefs > 0 && layer.numRefs <= 3
-			for j, diff := range layer.refs[:min(layer.numRefs, 3)] {
-				for _, previous := range layer.refs[:j] {
-					valid = valid && previous != diff
-				}
-				refID := id - int64(diff)
-				ref := stats.flexHistory[uint64(refID)&127]
-				valid = valid && diff != 0 && ref.id == refID && ref.ready&(1<<uint(i)) != 0
-			}
+func (stats *FrameStatistics) finalize(now int64, picture *pendingPicture, ready uint8, incomingTimestamp *uint32) {
+	if picture.flexible {
+		id, reset := stats.flexibleID(picture)
+		if reset {
+			stats.flexHistory = [128]referencePicture{}
 		}
-		if valid {
-			ready |= 1 << uint(i)
+		stats.flexID, stats.flexRawID = id, picture.pictureID
+		stats.hasFlexID = !picture.invalidRefs && picture.hasPictureID
+		stats.flexHistory[uint64(id)&127] = referencePicture{id: id, ready: ready}
+		stats.hasTL0 = false
+	} else {
+		stats.hasFlexID = false
+		if picture.hasTL0 && picture.tid == 0 {
+			stats.hasTL0, stats.lastTL0, stats.tl0Ready = true, picture.tl0, ready
 		}
 	}
-	if ready != uint8((1<<uint(picture.maxSID+1))-1) {
-		ready = 0
+	stats.prevReady = ready
+	stats.prevPID, stats.prevPIDMask, stats.hasPrevPID = picture.pictureID, picture.pictureMask, picture.hasPictureID
+
+	decodable := ready != 0
+	if !stats.initialized || stats.rtpTimestamps[picture.rtpTimestamp] > 0 || (incomingTimestamp != nil && picture.rtpTimestamp == *incomingTimestamp) {
+		stats.frameComplete[picture.rtpTimestamp] = decodable
 	}
-	return referencePicture{id: id, ready: ready}, reset
+	if decodable {
+		sid := bits.Len8(ready) - 1
+		stats.framesComplete++
+		stats.intervalFrames++
+		stats.keyframeDeadline = now + stats.keyframeStallUS
+		stats.lastFrameSID = uint8(sid)
+		stats.frameWidth = picture.widths[sid]
+		stats.frameHeight = picture.heights[sid]
+		if stats.initialized && stats.rtpTimestamps[picture.rtpTimestamp] > 0 {
+			stats.uniqueCompleteFrames++
+		}
+	} else {
+		stats.framesLost++
+	}
+	stats.finalizedTimestamp, stats.hasFinalizedPicture = picture.rtpTimestamp, true
+	stats.nextSeq = picture.lastSeq + 1
+	stats.blocked = false
+	delete(stats.pending, picture.rtpTimestamp)
+	copy(stats.pendingOrder, stats.pendingOrder[1:])
+	stats.pendingOrder = stats.pendingOrder[:len(stats.pendingOrder)-1]
 }
 
 func (stats *FrameStatistics) bufferGrowthPhase() {
@@ -879,7 +980,7 @@ func (stats *FrameStatistics) TakeSample(sample *VideoQualitySample) {
 
 func (stats *FrameStatistics) fillBufferIndependent(sample *VideoQualitySample) {
 	// jitter
-	sample.FrameJitterUS = float64(stats.frameJitterQ4>>4) * 1_000_000 / float64(rtpClockRate)
+	sample.FrameJitterUS = float64(uint32(stats.frameJitterQ4>>4)/(rtpClockRate/1000)) * 1000
 	sample.PacketJitterUS = stats.packetJitterUS
 
 	// frame counts

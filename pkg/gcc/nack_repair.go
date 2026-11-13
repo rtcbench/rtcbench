@@ -13,11 +13,13 @@ const nackRepairAttribute = "rtcbench_nack_repair"
 
 type NACKRepairFactory struct{}
 
+const nackRepairHistory = 1024
+
 type repairedStream struct {
 	rtxSSRC uint32
 	latest  uint16
 	seen    bool
-	packets map[uint16]time.Time
+	packets map[uint16]struct{}
 	swept   time.Time
 }
 
@@ -44,40 +46,41 @@ func ObserveNACKRepair(attrs interceptor.Attributes, ssrc uint32, sequence uint1
 	}
 	stream := r.streams[ssrc]
 	if stream == nil {
-		stream = &repairedStream{packets: make(map[uint16]time.Time)}
+		stream = &repairedStream{packets: make(map[uint16]struct{})}
 		r.streams[ssrc] = stream
 	}
-	if len(rtxSSRC) > 0 {
+	if len(rtxSSRC) > 0 && rtxSSRC[0] != 0 {
 		stream.rtxSSRC = rtxSSRC[0]
+	}
+	value, repaired := attrs[webrtc.AttributeRtxSsrc]
+	if repairSSRC, ok := value.(uint32); ok && repairSSRC != 0 {
+		stream.rtxSSRC = repairSSRC
 	}
 	if !stream.seen || uint16(sequence-stream.latest) < 0x8000 {
 		stream.latest, stream.seen = sequence, true
 	}
 	now := time.Now()
 	if now.Sub(stream.swept) >= 200*time.Millisecond {
-		for seq, repaired := range stream.packets {
-			age := uint16(stream.latest - seq)
-			if now.Sub(repaired) > 2*time.Second || (age > 1024 && age < 0x8000) {
+		for seq := range stream.packets {
+			if age := uint16(stream.latest - seq); age > nackRepairHistory && age < 0x8000 {
 				delete(stream.packets, seq)
 			}
 		}
 		stream.swept = now
 	}
-	if _, repaired := attrs[webrtc.AttributeRtxSsrc]; !repaired {
+	if !repaired {
 		return
 	}
-	if len(stream.packets) >= 1024 {
-		var oldest uint16
-		var oldestTime time.Time
-		for seq, repaired := range stream.packets {
-			if oldestTime.IsZero() || repaired.Before(oldestTime) ||
-				(repaired.Equal(oldestTime) && uint16(stream.latest-seq) > uint16(stream.latest-oldest)) {
-				oldest, oldestTime = seq, repaired
+	if _, exists := stream.packets[sequence]; !exists && len(stream.packets) >= nackRepairHistory {
+		var oldest, oldestAge uint16
+		for seq := range stream.packets {
+			if age := uint16(stream.latest - seq); age >= oldestAge {
+				oldest, oldestAge = seq, age
 			}
 		}
 		delete(stream.packets, oldest)
 	}
-	stream.packets[sequence] = now
+	stream.packets[sequence] = struct{}{}
 }
 
 func (r *nackRepairInterceptor) BindRemoteStream(_ *interceptor.StreamInfo, reader interceptor.RTPReader) interceptor.RTPReader {
@@ -97,7 +100,6 @@ func (r *nackRepairInterceptor) BindRTCPWriter(writer interceptor.RTCPWriter) in
 	return interceptor.RTCPWriterFunc(func(packets []rtcp.Packet, attrs interceptor.Attributes) (int, error) {
 		filtered := make([]rtcp.Packet, 0, len(packets))
 		r.mu.Lock()
-		now := time.Now()
 		for _, packet := range packets {
 			if feedback, ok := packet.(*rtcp.TransportLayerCC); ok {
 				for mediaSSRC, stream := range r.streams {
@@ -110,6 +112,9 @@ func (r *nackRepairInterceptor) BindRTCPWriter(writer interceptor.RTCPWriter) in
 				}
 			}
 			nack, ok := packet.(*rtcp.TransportLayerNack)
+			if ok && r.isRepairSSRC(nack.MediaSSRC) {
+				continue
+			}
 			if !ok || r.streams[nack.MediaSSRC] == nil {
 				filtered = append(filtered, packet)
 				continue
@@ -118,7 +123,7 @@ func (r *nackRepairInterceptor) BindRTCPWriter(writer interceptor.RTCPWriter) in
 			var missing []uint16
 			for _, pair := range nack.Nacks {
 				pair.Range(func(sequence uint16) bool {
-					if repaired, ok := stream.packets[sequence]; !ok || now.Sub(repaired) > 2*time.Second {
+					if _, repaired := stream.packets[sequence]; !repaired {
 						missing = append(missing, sequence)
 					}
 					return true
@@ -136,6 +141,18 @@ func (r *nackRepairInterceptor) BindRTCPWriter(writer interceptor.RTCPWriter) in
 		}
 		return writer.Write(filtered, attrs)
 	})
+}
+
+func (r *nackRepairInterceptor) isRepairSSRC(ssrc uint32) bool {
+	if ssrc == 0 || r.streams[ssrc] != nil {
+		return false
+	}
+	for _, stream := range r.streams {
+		if stream.rtxSSRC == ssrc {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *nackRepairInterceptor) UnbindRemoteStream(info *interceptor.StreamInfo) {

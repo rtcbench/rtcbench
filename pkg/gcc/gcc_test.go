@@ -10,11 +10,10 @@ import (
 )
 
 func TestMaxBitrateFor(t *testing.T) {
-	if got := MaxBitrateFor(3_500_000); got != 5_260_000 {
-		t.Fatalf("got %d, want 5260000", got)
-	}
-	if got := MaxBitrateFor(0); got != 50_000_000 {
-		t.Fatalf("got %d, want 50000000", got)
+	for _, content := range []int{3_500_000, 0} {
+		if got := MaxBitrateFor(content); got != 1_000_000_000 {
+			t.Fatalf("content %d: got %d, want 1000000000", content, got)
+		}
 	}
 }
 

@@ -1,10 +1,12 @@
 package gcc
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"math"
-	"sort"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,12 +16,24 @@ import (
 	"github.com/pion/rtp"
 	"github.com/pion/sdp/v3"
 	"github.com/rtcbench/rtcbench/pkg/tuning"
+	"github.com/rtcbench/rtcbench/pkg/vp9"
 )
 
 const (
 	ntpUnixEpochOffsetSeconds = 2_208_988_800 // NTP starts in 1900; Unix starts in 1970.
 	compactNTPFractionBits    = 16
 	compactNTPTicksPerSecond  = 1 << compactNTPFractionBits
+
+	congestionControllerMinBitrate = 5_000
+	minVP9SVCBitrateKbps           = 30
+	maxReorderingTimeUS            = 1_000_000
+	startPhase                     = 2 * time.Second
+	maxLossReportAge               = 6 * time.Second
+	bweIncreaseInterval            = time.Second
+	lossIncreaseFactor             = 1.08
+	lossIncreaseBps                = 1_000
+	retransmitWindowMs             = 500
+	rtxHeaderBytes                 = 2
 )
 
 func compactNTP(now time.Time) uint32 {
@@ -31,11 +45,65 @@ func compactNTP(now time.Time) uint32 {
 	return uint32(seconds<<compactNTPFractionBits | fraction)
 }
 
+func compactNTPRTT(interval uint32) time.Duration {
+	value := int64(interval)
+	if interval > 0x8000_0000 {
+		value -= 1 << 32
+	}
+	us := max((value*1_000_000+compactNTPTicksPerSecond/2)/compactNTPTicksPerSecond, 1_000)
+	return time.Duration((us+500)/1000) * time.Millisecond
+}
+
+func vp9MinBitrate(width, height uint16) float64 {
+	kbps := max(int((600*math.Sqrt(float64(width)*float64(height))-95_000)/1000), 0)
+	return float64(max(kbps, minVP9SVCBitrateKbps) * 1000)
+}
+
 type sentPacket struct {
-	sent       time.Time
-	size       int
-	reported   bool
-	lossWindow uint64
+	sent  time.Duration
+	size  int
+	acked bool
+}
+
+type sendHistory struct {
+	packets []sentPacket
+	start   int
+	first   int64
+}
+
+func (h *sendHistory) add(seq int64, p sentPacket, window time.Duration) {
+	for h.start < len(h.packets) && p.sent-h.packets[h.start].sent > window {
+		h.start++
+	}
+	end := h.first + int64(len(h.packets))
+	if h.start == len(h.packets) || seq < end || seq-end > 1<<16 {
+		h.packets, h.start, h.first = h.packets[:0], 0, seq
+	} else if h.start*2 >= len(h.packets) {
+		n := copy(h.packets, h.packets[h.start:])
+		h.packets, h.first, h.start = h.packets[:n], h.first+int64(h.start), 0
+	}
+	for h.first+int64(len(h.packets)) < seq {
+		h.packets = append(h.packets, sentPacket{acked: true})
+	}
+	h.packets = append(h.packets, p)
+}
+
+func (h *sendHistory) get(seq int64) *sentPacket {
+	i := seq - h.first
+	if i < int64(h.start) || i >= int64(len(h.packets)) || h.packets[i].acked {
+		return nil
+	}
+	return &h.packets[i]
+}
+
+func (h *sendHistory) pending() int {
+	n := 0
+	for _, p := range h.packets[h.start:] {
+		if !p.acked {
+			n++
+		}
+	}
+	return n
 }
 
 type ratePoint struct {
@@ -43,44 +111,273 @@ type ratePoint struct {
 	bytes int
 }
 
+type rateWindow struct {
+	points []ratePoint
+	head   int
+	bytes  int
+}
+
+func (w *rateWindow) trim(now, window int64) {
+	for w.head < len(w.points) && w.points[w.head].at < now-window {
+		w.bytes -= w.points[w.head].bytes
+		w.head++
+	}
+	if w.head > 0 && w.head*2 >= len(w.points) {
+		n := copy(w.points, w.points[w.head:])
+		w.points, w.head = w.points[:n], 0
+	}
+}
+
+func (w *rateWindow) add(at int64, bytes int, window int64) {
+	w.trim(at, window)
+	w.points = append(w.points, ratePoint{at, bytes})
+	w.bytes += bytes
+}
+
+func (w *rateWindow) rate(now, window int64) float64 {
+	w.trim(now, window)
+	points := w.points[w.head:]
+	if len(points) < 2 || now-points[0].at < 100_000 {
+		return 0
+	}
+	return float64(w.bytes-points[0].bytes) * 8e6 / float64(now-points[0].at)
+}
+
+type packetResult struct {
+	seq, sent, recv int64
+	size            int
+}
+
+func compareReceiveTime(a, b packetResult) int {
+	if a.recv != b.recv {
+		return cmp.Compare(a.recv, b.recv)
+	}
+	if a.sent != b.sent {
+		return cmp.Compare(a.sent, b.sent)
+	}
+	return cmp.Compare(a.seq, b.seq)
+}
+
+type throughputEstimator struct {
+	cfg          tuning.Throughput
+	window       []packetResult
+	head         int
+	discarded    int64
+	hasDiscarded bool
+}
+
+func (t *throughputEstimator) outside() bool {
+	w := t.window[t.head:]
+	if len(w) == 0 {
+		return false
+	}
+	if len(w) > t.cfg.MaxWindowPackets {
+		return true
+	}
+	span := w[len(w)-1].recv - w[0].recv
+	if span > t.cfg.MaxWindowDuration.Microseconds() {
+		return true
+	}
+	return len(w) > t.cfg.WindowPackets && span > t.cfg.MinWindowDuration.Microseconds()
+}
+
+func (t *throughputEstimator) add(results []packetResult) {
+	for _, p := range results {
+		t.window = append(t.window, p)
+		w := t.window[t.head:]
+		for i := len(w) - 1; i > 0 && w[i].recv < w[i-1].recv; i-- {
+			w[i], w[i-1] = w[i-1], w[i]
+		}
+		if w[len(w)-1].recv-p.recv > maxReorderingTimeUS {
+			t.window, t.head, t.hasDiscarded = t.window[:0], 0, false
+		}
+	}
+	for t.outside() {
+		if sent := t.window[t.head].sent; !t.hasDiscarded || sent > t.discarded {
+			t.discarded, t.hasDiscarded = sent, true
+		}
+		t.head++
+	}
+	if t.head > 0 && t.head*2 >= len(t.window) {
+		n := copy(t.window, t.window[t.head:])
+		t.window, t.head = t.window[:n], 0
+	}
+}
+
+func (t *throughputEstimator) bitrate() (float64, bool) {
+	w := t.window[t.head:]
+	if len(w) == 0 || len(w) < min(t.cfg.RequiredPackets, t.cfg.WindowPackets) {
+		return 0, false
+	}
+	var largestGap, secondGap int64
+	for i := 1; i < len(w); i++ {
+		if gap := w[i].recv - w[i-1].recv; gap > largestGap {
+			secondGap, largestGap = largestGap, gap
+		} else if gap > secondGap {
+			secondGap = gap
+		}
+	}
+	firstSend, lastSend := int64(math.MaxInt64), int64(math.MinInt64)
+	firstRecv, lastRecv := int64(math.MaxInt64), int64(math.MinInt64)
+	var recvSize, sendSize, firstRecvSize, lastSendSize int64
+	sentPackets := 0
+	for _, p := range w {
+		if p.recv < firstRecv {
+			firstRecv, firstRecvSize = p.recv, int64(p.size)
+		}
+		lastRecv = max(lastRecv, p.recv)
+		recvSize += int64(p.size)
+		if t.hasDiscarded && p.sent < t.discarded {
+			continue
+		}
+		if p.sent > lastSend {
+			lastSend, lastSendSize = p.sent, int64(p.size)
+		}
+		firstSend = min(firstSend, p.sent)
+		sendSize += int64(p.size)
+		sentPackets++
+	}
+	recvSize -= firstRecvSize
+	sendSize -= lastSendSize
+	recvRate := float64(recvSize * 8_000_000 / max(lastRecv-firstRecv-largestGap+secondGap, 1_000))
+	if sentPackets < min(t.cfg.RequiredPackets, t.cfg.WindowPackets) {
+		return recvRate, true
+	}
+	return min(float64(sendSize*8_000_000/max(lastSend-firstSend, 1_000)), recvRate), true
+}
+
+type rateBucket struct {
+	ms, sum int64
+	samples int
+}
+
+type rateLimiter struct {
+	buckets  []rateBucket
+	head     int
+	first    int64
+	total    int64
+	samples  int
+	windowMs int64
+}
+
+func newRateLimiter(windowMs int64) rateLimiter {
+	return rateLimiter{first: -1, windowMs: windowMs}
+}
+
+func (r *rateLimiter) eraseOld(now int64) {
+	for r.head < len(r.buckets) && r.buckets[r.head].ms < now-r.windowMs+1 {
+		r.total -= r.buckets[r.head].sum
+		r.samples -= r.buckets[r.head].samples
+		r.head++
+	}
+	if r.head > 0 && r.head*2 >= len(r.buckets) {
+		n := copy(r.buckets, r.buckets[r.head:])
+		r.buckets, r.head = r.buckets[:n], 0
+	}
+}
+
+func (r *rateLimiter) rate(now int64) (int64, bool) {
+	r.eraseOld(now)
+	active := int64(0)
+	if r.first != -1 {
+		if r.first <= now-r.windowMs {
+			active = r.windowMs
+		} else {
+			active = now - r.first + 1
+		}
+	}
+	if r.samples == 0 || active <= 1 || (r.samples <= 1 && active < r.windowMs) {
+		return 0, false
+	}
+	return int64(float32(r.total)*(float32(8000)/float32(active)) + .5), true
+}
+
+func (r *rateLimiter) update(count, now int64) {
+	recent := r.head < len(r.buckets) && r.buckets[len(r.buckets)-1].ms > now-r.windowMs*3/2
+	r.eraseOld(now)
+	if r.first == -1 || (r.samples == 0 && !recent) {
+		r.first = now
+	}
+	if r.head == len(r.buckets) || now != r.buckets[len(r.buckets)-1].ms {
+		if r.head < len(r.buckets) && now < r.buckets[len(r.buckets)-1].ms {
+			now = r.buckets[len(r.buckets)-1].ms
+		}
+		r.buckets = append(r.buckets, rateBucket{ms: now})
+	}
+	last := &r.buckets[len(r.buckets)-1]
+	last.sum += count
+	last.samples++
+	r.total += count
+	r.samples++
+}
+
+func (r *rateLimiter) tryUse(bytes int, now int64, maxBps float64) bool {
+	if current, ok := r.rate(now); ok && float64(current+int64(bytes)*8*1000/r.windowMs) > maxBps {
+		return false
+	}
+	r.update(int64(bytes), now)
+	return true
+}
+
+type lossReport struct {
+	highest uint32
+	lost    int32
+}
+
+type bitrateAt struct {
+	at   time.Time
+	rate float64
+}
+
 type BandwidthEstimator struct {
 	repairGate      chan struct{}
+	repairIdle      chan struct{}
+	repairsQueued   int
 	paceTime        time.Time
 	paceDebt        float64
 	done            chan struct{}
-	nextTransport   uint16
+	nextTransport   int64
 	localSSRCs      map[uint32]bool
 	mu              sync.Mutex
 	now             func() time.Time
 	epoch           time.Time
-	target, maximum float64
-	rembLimit       float64
-	history         map[uint16]sentPacket
+	history         sendHistory
 	closed          bool
 	onChange        func(int)
+	reported        int
 	refTime         int64
 	hasRef          bool
+	statuses        []uint16
+	results         []packetResult
+	transportFed    bool
+	lastDelayUpdate time.Time
 	delayEstimator
-	state                      string
-	lastControl, lastDecrease  time.Time
-	capacity                   float64
-	normalSince                time.Time
-	rtt                        time.Duration
-	hasRTT                     bool
-	lastAck                    time.Time
-	lastAckArrival             int64
-	received, sent             []ratePoint
-	throughput, sentRate, loss float64
-	lossReceived, lossTotal    int
-	lossStart                  time.Time
-	lossWindow                 uint64
-	pad                        func(bytes int) int
-	padding                    *Padding
-	repaired                   int
-	mediaBytes, repairBytes    int64
-	cfg                        tuning.WebRTC
-	minimum                    float64
-	windowUS                   int64
+	aimd                                       aimdRateControl
+	throughput                                 throughputEstimator
+	acked                                      float64
+	hasAcked                                   bool
+	sent                                       rateWindow
+	sentRate                                   float64
+	normalSince                                time.Time
+	target, lossTarget                         float64
+	delayLimit, receiverLimit                  float64
+	minimum, configuredMinimum, encoderMinimum float64
+	maximum                                    float64
+	rtt                                        time.Duration
+	hasRTT                                     bool
+	lossReports                                map[uint32]lossReport
+	lossFraction                               int
+	lostSince, expectedSince                   int64
+	firstLossReport, lastLossReport            time.Time
+	lastLossDecrease                           time.Time
+	decreasedSinceFraction                     bool
+	minHistory                                 []bitrateAt
+	retransmissions                            rateLimiter
+	pad                                        func(bytes int) int
+	padding                                    *Padding
+	repaired                                   int
+	mediaBytes, repairBytes                    int64
+	cfg                                        tuning.WebRTC
 }
 
 type paddingKey struct{}
@@ -91,26 +388,42 @@ func NewBandwidthEstimator(initial, maximum int) (*BandwidthEstimator, error) {
 
 func NewTunedBandwidthEstimator(t *tuning.WebRTC, initial, maximum int) (*BandwidthEstimator, error) {
 	cfg := *tuning.OrDefault(t)
-	minimum := cfg.BandwidthEstimation.MinBitrateKbps * 1000
-	if maximum < minimum || initial <= 0 {
+	be := &cfg.BandwidthEstimation
+	configured := float64(be.MinBitrateKbps * 1000)
+	minimum := max(configured, congestionControllerMinBitrate)
+	if float64(maximum) < minimum || initial <= 0 {
 		return nil, errors.New("invalid bandwidth estimator bounds")
 	}
 	now := time.Now()
-	return &BandwidthEstimator{
-		now:            time.Now,
-		epoch:          now,
-		target:         float64(max(minimum, min(initial, maximum))),
-		maximum:        float64(maximum),
-		history:        make(map[uint16]sentPacket),
-		done:           make(chan struct{}),
-		repairGate:     make(chan struct{}, 1),
-		delayEstimator: newDelayEstimator(cfg.BandwidthEstimation),
-		state:          "hold",
-		rtt:            cfg.BandwidthEstimation.InitialRTT,
-		cfg:            cfg,
-		minimum:        float64(minimum),
-		windowUS:       cfg.BandwidthEstimation.ThroughputWindow.Microseconds(),
-	}, nil
+	start := max(minimum, min(float64(initial), float64(maximum)))
+	e := &BandwidthEstimator{
+		now:               time.Now,
+		epoch:             now,
+		done:              make(chan struct{}),
+		repairGate:        make(chan struct{}, 1),
+		delayEstimator:    newDelayEstimator(*be),
+		target:            start,
+		reported:          int(start),
+		lossTarget:        start,
+		delayLimit:        math.Inf(1),
+		receiverLimit:     math.Inf(1),
+		minimum:           minimum,
+		configuredMinimum: configured,
+		maximum:           float64(maximum),
+		lossReports:       make(map[uint32]lossReport),
+		retransmissions:   newRateLimiter(retransmitWindowMs),
+		cfg:               cfg,
+	}
+	e.aimd = newAIMDRateControl(&e.cfg.BandwidthEstimation.AIMD, start, minimum, be.InitialRTT)
+	e.throughput.cfg = be.Throughput
+	return e, nil
+}
+
+func (e *BandwidthEstimator) measuredRTT() time.Duration {
+	if e.hasRTT {
+		return e.rtt
+	}
+	return 0
 }
 
 func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer interceptor.RTPWriter) interceptor.RTPWriter {
@@ -133,13 +446,30 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 	var nextRTX uint16
 	var hasRTX bool
 	var extID uint8
+	stream := paddingStream{ssrc: info.SSRCRetransmission, payloadType: info.PayloadTypeRetransmission}
 	for _, ext := range info.RTPHeaderExtensions {
-		if ext.URI == sdp.TransportCCURI {
-			extID = uint8(ext.ID)
-			break
+		switch ext.URI {
+		case sdp.TransportCCURI:
+			if extID == 0 {
+				extID = uint8(ext.ID)
+				stream.transportID = extID
+			}
+		case sdp.SDESMidURI:
+			stream.midID = uint8(ext.ID)
+		case sdp.SDESRTPStreamIDURI:
+			stream.ridID = uint8(ext.ID)
+		case sdp.SDESRepairRTPStreamIDURI:
+			stream.rridID = uint8(ext.ID)
 		}
 	}
+	vp9Stream := strings.EqualFold(info.MimeType, "video/VP9")
+	ticksPerMs := int64(info.ClockRate / 1000)
+	if ticksPerMs == 0 {
+		ticksPerMs = 90
+	}
 	var large *rtp.Packet
+	var lastMediaTimestamp uint32
+	var lastMediaTime time.Time
 	var write interceptor.RTPWriterFunc
 	write = func(header *rtp.Header, payload []byte, attrs interceptor.Attributes) (int, error) {
 		copy := header.Clone()
@@ -149,22 +479,41 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 				return 0, err
 			}
 		}
-		e.mu.Lock()
 		padding := attrs[paddingKey{}] != nil
 		rtx := info.SSRCRetransmission != 0 && header.SSRC == info.SSRCRetransmission
+		encoderMinimum := 0.0
+		if vp9Stream && !padding && !rtx && header.SSRC == info.SSRC && len(payload) > 0 && payload[0]&0x02 != 0 {
+			var desc vp9.PayloadDescriptor
+			if vp9.ParseVP9PayloadDescriptor(payload, &desc) == nil && desc.SSResolutionPresent != 0 {
+				encoderMinimum = vp9MinBitrate(desc.SSWidths[0], desc.SSHeights[0])
+			}
+		}
+		e.mu.Lock()
+		if encoderMinimum > 0 && encoderMinimum != e.encoderMinimum {
+			e.setEncoderMinimum(encoderMinimum)
+		}
 		originalSequence := header.SequenceNumber
-		if rtx && len(payload) >= 2 {
-			originalSequence = binary.BigEndian.Uint16(payload[:2])
+		if rtx && len(payload) >= rtxHeaderBytes {
+			originalSequence = binary.BigEndian.Uint16(payload[:rtxHeaderBytes])
 		}
 		original := mediaHistory[int(originalSequence)%len(mediaHistory)]
 		knownOriginal := original.valid && original.sequence == originalSequence && original.timestamp == header.Timestamp
 		repair := !padding && (rtx || (header.SSRC == info.SSRC && knownOriginal))
+		size := header.MarshalSize() + len(payload) + int(header.PaddingSize)
 		if repair {
+			if knownOriginal && (original.pending || (!original.lastRepair.IsZero() && e.now().Sub(original.lastRepair) < e.measuredRTT()+e.cfg.Retransmission.ResendRTTMargin)) {
+				e.mu.Unlock()
+				return header.MarshalSize() + len(payload), nil
+			}
+			originalSize := size
+			if rtx && len(payload) >= rtxHeaderBytes {
+				originalSize -= rtxHeaderBytes
+			}
+			if !e.retransmissions.tryUse(originalSize, e.now().Sub(e.epoch).Milliseconds(), e.target) {
+				e.mu.Unlock()
+				return header.MarshalSize() + len(payload), nil
+			}
 			if knownOriginal {
-				if original.pending || (!original.lastRepair.IsZero() && e.now().Sub(original.lastRepair) < e.rtt+e.cfg.Retransmission.ResendRTTMargin) {
-					e.mu.Unlock()
-					return header.MarshalSize() + len(payload), nil
-				}
 				mediaHistory[int(originalSequence)%len(mediaHistory)].pending = true
 				defer func() {
 					e.mu.Lock()
@@ -175,6 +524,17 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 					e.mu.Unlock()
 				}()
 			}
+			if e.repairsQueued == 0 {
+				e.repairIdle = make(chan struct{})
+			}
+			e.repairsQueued++
+			defer func() {
+				e.mu.Lock()
+				if e.repairsQueued--; e.repairsQueued == 0 {
+					close(e.repairIdle)
+				}
+				e.mu.Unlock()
+			}()
 			e.mu.Unlock()
 			select {
 			case e.repairGate <- struct{}{}:
@@ -183,13 +543,23 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 				return 0, errors.New("bandwidth estimator closed")
 			}
 			e.mu.Lock()
+		} else {
+			for e.repairsQueued > 0 && !e.closed {
+				idle := e.repairIdle
+				e.mu.Unlock()
+				select {
+				case <-idle:
+				case <-e.done:
+					return 0, errors.New("bandwidth estimator closed")
+				}
+				e.mu.Lock()
+			}
 		}
 		if e.closed {
 			e.mu.Unlock()
 			return 0, errors.New("bandwidth estimator closed")
 		}
 		now := e.now()
-		size := header.MarshalSize() + len(payload) + int(header.PaddingSize)
 		for {
 			now = e.now()
 			// Chromium defaults to 1.1 pacing for video with send-side TWCC.
@@ -226,26 +596,30 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 			header.SequenceNumber = nextRTX
 			nextRTX++
 		}
-
+		media := !repair && !padding && !header.Padding
+		if padding && rtx && len(payload) == 0 && !lastMediaTime.IsZero() {
+			header.Timestamp = lastMediaTimestamp + uint32((now.Sub(lastMediaTime).Microseconds()+500)/1000*ticksPerMs)
+		} else if media && header.SSRC == info.SSRC {
+			lastMediaTimestamp, lastMediaTime = header.Timestamp, now
+		}
+		seq := int64(-1)
 		if raw := header.GetExtension(extID); extID != 0 && len(raw) == 2 {
-			seq := e.nextTransport
+			seq = e.nextTransport
 			e.nextTransport++
-			binary.BigEndian.PutUint16(raw, seq)
-			size := header.MarshalSize() + len(payload) + int(header.PaddingSize)
-			packet := sentPacket{sent: now, size: size}
-			e.history[seq] = packet
+			binary.BigEndian.PutUint16(raw, uint16(seq))
+			e.history.add(seq, sentPacket{sent: now.Sub(e.epoch), size: size}, e.cfg.BandwidthEstimation.FeedbackHistory)
 		}
 		e.mu.Unlock()
 		n, err := writer.Write(header, payload, attrs)
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		if err != nil || n == 0 {
-			if raw := header.GetExtension(extID); extID != 0 && len(raw) == 2 {
-				delete(e.history, binary.BigEndian.Uint16(raw))
+			if p := e.history.get(seq); p != nil {
+				p.acked = true
 			}
 			return n, err
 		}
-		if !repair && !padding && !header.Padding {
+		if media {
 			mediaHistory[int(header.SequenceNumber)%len(mediaHistory)] = mediaPacket{sequence: header.SequenceNumber, timestamp: header.Timestamp, valid: true}
 			// Chromium's kRecentLargePacket: replace when not 100 bytes smaller, or older than 2^13 packets.
 			replace := large == nil || len(payload)+100 > len(large.Payload)
@@ -258,14 +632,12 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 			}
 		}
 		if extID != 0 {
-			at := e.now().Sub(e.epoch).Microseconds()
-			e.sent = append(e.sent, ratePoint{at, size})
-			e.sent, e.sentRate = windowRate(e.sent, at, e.windowUS)
+			e.sent.add(e.now().Sub(e.epoch).Microseconds(), size, e.cfg.BandwidthEstimation.AIMD.ApplicationLimitedWindow.Microseconds())
 		}
 		if repair {
 			e.repaired += size
 			e.repairBytes += int64(size)
-		} else if !padding && !header.Padding {
+		} else if media {
 			e.mediaBytes += int64(size)
 		}
 		if repair && knownOriginal {
@@ -284,7 +656,7 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 				e.mu.Unlock()
 				return 0
 			}
-			packets := paddingPackets(large, info.SSRCRetransmission, info.PayloadTypeRetransmission, bytes, e.cfg.Padding)
+			packets := paddingPackets(large, stream, bytes, e.cfg.Padding)
 			e.mu.Unlock()
 			sent := 0
 			for _, p := range packets {
@@ -304,26 +676,39 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 	return write
 }
 
+type paddingStream struct {
+	ssrc                              uint32
+	payloadType                       uint8
+	transportID, midID, ridID, rridID uint8
+}
+
 // paddingPackets follows Chromium's RTPSender::GeneratePadding for video with RTX: copies of the most
 // recent large media packet while at least 50 bytes are wanted and the overshoot stays within 3x,
-// then full 224-byte padding-only packets (rtp_sender.cc kMaxPaddingLength)
-func paddingPackets(large *rtp.Packet, ssrc uint32, payloadType uint8, target int, t tuning.Padding) []*rtp.Packet {
+// then full 255-byte padding-only packets (rtp_sender.cc kMaxPaddingLength)
+func paddingPackets(large *rtp.Packet, s paddingStream, target int, t tuning.Padding) []*rtp.Packet {
 	var packets []*rtp.Packet
 	left := target
 	overshoot := int((t.MaxPaddingSizeFactor-1)*float64(target) + .5)
-	for left >= t.MinPayloadPaddingBytes && len(large.Payload)+2 <= overshoot+left {
+	for left >= t.MinPayloadPaddingBytes && len(large.Payload)+rtxHeaderBytes <= overshoot+left {
 		header := large.Header.Clone()
-		header.SSRC, header.PayloadType = ssrc, payloadType
-		payload := make([]byte, 2+len(large.Payload))
+		header.SSRC, header.PayloadType = s.ssrc, s.payloadType
+		payload := make([]byte, rtxHeaderBytes+len(large.Payload))
 		binary.BigEndian.PutUint16(payload, large.SequenceNumber)
-		copy(payload[2:], large.Payload)
+		copy(payload[rtxHeaderBytes:], large.Payload)
 		packets = append(packets, &rtp.Packet{Header: header, Payload: payload})
 		left -= min(left, len(payload))
 	}
 	for left > 0 {
-		header := large.Header.Clone()
-		header.SSRC, header.PayloadType, header.Marker = ssrc, payloadType, false
-		header.Padding, header.PaddingSize = true, byte(t.PaddingPacketBytes)
+		header := rtp.Header{Version: 2, Padding: true, PaddingSize: byte(t.PaddingPacketBytes), SSRC: s.ssrc, PayloadType: s.payloadType, Timestamp: large.Timestamp}
+		if s.transportID != 0 {
+			_ = header.SetExtension(s.transportID, []byte{0, 0})
+		}
+		if mid := large.Header.GetExtension(s.midID); s.midID != 0 && len(mid) > 0 {
+			_ = header.SetExtension(s.midID, mid)
+		}
+		if rid := large.Header.GetExtension(s.ridID); s.ridID != 0 && s.rridID != 0 && len(rid) > 0 {
+			_ = header.SetExtension(s.rridID, rid)
+		}
 		packets = append(packets, &rtp.Packet{Header: header})
 		left -= min(left, t.PaddingPacketBytes)
 	}
@@ -384,56 +769,74 @@ func (e *BandwidthEstimator) WriteRTCP(packets []rtcp.Packet, _ interceptor.Attr
 		return errors.New("bandwidth estimator closed")
 	}
 	now := e.now()
-	for seq, packet := range e.history {
-		if now.Sub(packet.sent) > e.cfg.BandwidthEstimation.FeedbackHistory {
-			delete(e.history, seq)
+	ntp := compactNTP(now)
+	var lostDelta, packetsDelta int64
+	var rtt time.Duration
+	var remb float64
+	reported, measured, limited := false, false, false
+	reportBlocks := func(reports []rtcp.ReceptionReport) {
+		for _, r := range reports {
+			if !e.localSSRCs[r.SSRC] {
+				continue
+			}
+			reported = true
+			lost := int32(r.TotalLost<<8) >> 8
+			if last, ok := e.lossReports[r.SSRC]; ok {
+				packetsDelta += int64(r.LastSequenceNumber) - int64(last.highest)
+				lostDelta += int64(lost) - int64(last.lost)
+			}
+			e.lossReports[r.SSRC] = lossReport{r.LastSequenceNumber, lost}
+			if r.LastSenderReport != 0 {
+				rtt, measured = compactNTPRTT(ntp-r.LastSenderReport-r.Delay), true
+			}
 		}
 	}
-	before := int(e.target)
 	for _, packet := range packets {
-		if rr, ok := packet.(*rtcp.ReceiverReport); ok {
-			ntp := compactNTP(now)
-			for _, report := range rr.Reports {
-				if elapsed := int32(ntp - report.LastSenderReport - report.Delay); e.localSSRCs[report.SSRC] && report.LastSenderReport != 0 && elapsed > 0 {
-					e.rtt = time.Duration(elapsed) * time.Second / compactNTPTicksPerSecond
-					e.hasRTT = true
-				}
+		switch p := packet.(type) {
+		case *rtcp.ReceiverReport:
+			reportBlocks(p.Reports)
+		case *rtcp.SenderReport:
+			reportBlocks(p.Reports)
+		case *rtcp.ReceiverEstimatedMaximumBitrate:
+			if v := float64(p.Bitrate); v >= 0 && !math.IsInf(v, 0) {
+				remb, limited = v, true
 			}
 		}
-		if remb, ok := packet.(*rtcp.ReceiverEstimatedMaximumBitrate); ok {
-			limit := float64(remb.Bitrate)
-			if limit > 0 && !math.IsNaN(limit) && !math.IsInf(limit, 0) {
-				e.rembLimit = limit
-				if !e.hasRef {
-					e.target = limit
-				}
+	}
+	if limited {
+		e.receiverLimit = remb
+		if remb == 0 {
+			e.receiverLimit = math.Inf(1)
+		}
+		e.applyTargetLimits()
+	}
+	if reported && packetsDelta != 0 && packetsDelta-lostDelta >= 1 {
+		e.updatePacketsLost(lostDelta, packetsDelta, now)
+	}
+	if measured {
+		e.rtt, e.hasRTT, e.aimd.rtt = rtt, true, rtt
+	}
+	for _, packet := range packets {
+		if feedback, ok := packet.(*rtcp.TransportLayerCC); ok {
+			if err := e.feedback(now, feedback); err != nil {
+				e.mu.Unlock()
+				return err
 			}
-			continue
-		}
-		feedback, ok := packet.(*rtcp.TransportLayerCC)
-		if !ok {
-			continue
-		}
-		if err := e.feedback(now, feedback); err != nil {
-			e.mu.Unlock()
-			return err
 		}
 	}
-	e.update(now)
-	e.target = min(max(e.target, e.minimum), e.maximum)
-	if e.rembLimit > 0 {
-		e.target = min(e.target, e.rembLimit)
-	}
+	e.updateEstimate(now)
 	after, callback := int(e.target), e.onChange
+	changed := after != e.reported
+	e.reported = after
 	e.mu.Unlock()
-	if after != before && callback != nil {
+	if changed && callback != nil {
 		callback(after)
 	}
 	return nil
 }
 
 func (e *BandwidthEstimator) feedback(now time.Time, fb *rtcp.TransportLayerCC) error {
-	statuses := make([]uint16, 0, int(fb.PacketStatusCount))
+	statuses := e.statuses[:0]
 	for _, chunk := range fb.PacketChunks {
 		switch chunk := chunk.(type) {
 		case *rtcp.RunLengthChunk:
@@ -450,12 +853,13 @@ func (e *BandwidthEstimator) feedback(now time.Time, fb *rtcp.TransportLayerCC) 
 			return errors.New("invalid transport feedback chunk")
 		}
 	}
+	e.statuses = statuses
 	if len(statuses) != int(fb.PacketStatusCount) {
 		return errors.New("truncated transport feedback")
 	}
 	needed := 0
 	for _, status := range statuses {
-		if status == 1 || status == 2 {
+		if status == rtcp.TypeTCCPacketReceivedSmallDelta || status == rtcp.TypeTCCPacketReceivedLargeDelta {
 			needed++
 		}
 	}
@@ -470,139 +874,157 @@ func (e *BandwidthEstimator) feedback(now time.Time, fb *rtcp.TransportLayerCC) 
 	if !e.hasRef || ref > e.refTime {
 		e.refTime, e.hasRef = ref, true
 	}
-	arrival := ref * 64_000
+	base := ref * 64_000
+	var sinceBase int64
 	deltaIndex := 0
-	var feedbackRTT time.Duration
+	last := e.nextTransport - 1
+	results := e.results[:0]
 	for i, status := range statuses {
-		if status == 1 || status == 2 {
-			arrival += fb.RecvDeltas[deltaIndex].Delta
+		received := status == rtcp.TypeTCCPacketReceivedSmallDelta || status == rtcp.TypeTCCPacketReceivedLargeDelta
+		if received {
+			sinceBase += fb.RecvDeltas[deltaIndex].Delta
 			deltaIndex++
 		}
-		seq := fb.BaseSequenceNumber + uint16(i)
-		packet, ok := e.history[seq]
-		if !ok {
+		seq := last + int64(int16(fb.BaseSequenceNumber+uint16(i)-uint16(last)))
+		packet := e.history.get(seq)
+		if packet == nil || !received {
 			continue
 		}
-		if e.lossStart.IsZero() {
-			e.lossStart = now
-		}
-		if !packet.reported {
-			e.lossTotal++
-			packet.reported, packet.lossWindow = true, e.lossWindow
-		}
-		if status == 0 {
-			e.history[seq] = packet
-			continue
-		}
-		delete(e.history, seq)
-		if packet.lossWindow != e.lossWindow {
-			e.lossTotal++
-		}
-		e.lossReceived++
-		if status != 1 && status != 2 {
-			continue
-		}
-		if e.lastAck.IsZero() || arrival > e.lastAckArrival {
-			e.lastAck, e.lastAckArrival = now, arrival
-		}
-		e.received = append(e.received, ratePoint{arrival, packet.size})
-		e.addArrival(packet.sent.Sub(e.epoch).Microseconds(), arrival)
-		if age := now.Sub(packet.sent); age > 0 && (feedbackRTT == 0 || age < feedbackRTT) {
-			feedbackRTT = age
-		}
+		packet.acked = true
+		results = append(results, packetResult{seq: seq, sent: packet.sent.Milliseconds() * 1000, recv: base + sinceBase/1000*1000, size: packet.size})
 	}
-	if !e.hasRTT && feedbackRTT > 0 {
-		e.rtt = max((3*e.rtt+feedbackRTT)/4, 10*time.Millisecond)
+	e.results = results
+	if len(results) == 0 {
+		return nil
 	}
+	e.transportFed = true
+	slices.SortFunc(results, compareReceiveTime)
+	e.throughput.add(results)
+	e.acked, e.hasAcked = e.throughput.bitrate()
+	if e.lastDelayUpdate.IsZero() || now.Sub(e.lastDelayUpdate) > e.cfg.BandwidthEstimation.InterArrival.StreamTimeout {
+		e.delayEstimator = newDelayEstimator(e.cfg.BandwidthEstimation)
+	}
+	e.lastDelayUpdate = now
+	system := now.Sub(e.epoch).Microseconds()
+	for _, r := range results {
+		e.addArrival(r.sent, r.recv, system)
+	}
+	e.updateDelayBased(now)
+	e.updateEstimate(now)
 	return nil
 }
 
-func windowRate(points []ratePoint, now, window int64) ([]ratePoint, float64) {
-	first := 0
-	for first < len(points) && points[first].at < now-window {
-		first++
+func (e *BandwidthEstimator) updateDelayBased(now time.Time) {
+	if e.usage == "overuse" {
+		switch {
+		case e.hasAcked && e.aimd.timeToReduceFurther(now, e.acked):
+			e.updateAIMD(now)
+		case !e.hasAcked && e.aimd.timeToReduceFurther(now, e.aimd.rate/2-1):
+			e.aimd.setEstimate(e.aimd.rate/2, now)
+		default:
+			return
+		}
+	} else {
+		e.updateAIMD(now)
 	}
-	points = points[first:]
-	if len(points) < 2 {
-		return points, 0
-	}
-	span := now - points[0].at
-	if span < 100_000 {
-		return points, 0
-	}
-	bytes := 0
-	for _, p := range points[1:] {
-		bytes += p.bytes
-	}
-	return points, float64(bytes) * 8e6 / float64(span)
+	e.delayLimit = e.aimd.rate
+	e.applyTargetLimits()
 }
 
-func (e *BandwidthEstimator) update(now time.Time) {
-	if len(e.received) > 0 {
-		sort.Slice(e.received, func(i, j int) bool { return e.received[i].at < e.received[j].at })
-		e.received, e.throughput = windowRate(e.received, e.received[len(e.received)-1].at, e.windowUS)
-	}
-	e.sent, e.sentRate = windowRate(e.sent, now.Sub(e.epoch).Microseconds(), e.windowUS)
-	freshLoss := false
+func (e *BandwidthEstimator) updateAIMD(now time.Time) {
 	be := &e.cfg.BandwidthEstimation
-	lossThreshold := be.Loss.DecreaseThresholdPercent / 100
-	if !e.lossStart.IsZero() && now.Sub(e.lossStart) >= be.Loss.Window {
-		e.loss = float64(e.lossTotal-e.lossReceived) / float64(max(e.lossTotal, 1))
-		e.lossTotal, e.lossReceived = 0, 0
-		e.lossWindow++
-		e.lossStart = now
-		freshLoss = true
-	}
-	if e.usage != "normal" || e.loss > lossThreshold || e.sentRate < be.AIMD.ApplicationLimitedRatio*e.target {
-		e.normalSince = time.Time{}
-	}
-
-	if freshLoss && e.loss > lossThreshold {
-		e.target *= 1 - be.Loss.DecreaseFactor*e.loss
-		if !e.lastAck.IsZero() && now.Sub(e.lastAck) <= be.ThroughputWindow {
-			e.target = max(e.target, e.throughput)
-		}
-		e.state, e.lastDecrease, e.lastControl = "decrease", now, now
-		e.target = min(max(e.target, e.minimum), e.maximum)
-		return
-	}
-	if e.lastControl.IsZero() {
-		e.lastControl = now
-	}
-	delta := min(now.Sub(e.lastControl).Seconds(), 1)
-	if delta < .05 || e.throughput <= 0 {
-		return
-	}
-	e.lastControl = now
 	a := &be.AIMD
-	if e.throughput > 0 && e.usage == "overuse" && (e.lastDecrease.IsZero() || now.Sub(e.lastDecrease) >= max(a.MinDecreaseInterval, e.rtt)) {
-		e.target = min(e.target, a.Beta*e.throughput)
-		e.capacity = e.throughput
-		e.state, e.lastDecrease = "decrease", now
-
-	} else if e.usage == "normal" && e.sentRate >= a.ApplicationLimitedRatio*e.target {
-		if e.normalSince.IsZero() {
-			e.normalSince = now
-		}
-		// Chromium 149 skips the classic 2%/10% loss branch once LossBasedBweV2 is ready
-		// (send_side_bandwidth_estimation.cc), so moderate loss does not hold the delay-based increase.
-		// Sustained normal delivery also lets us probe beyond a stale capacity estimate
-		stale := a.StaleCapacityAfter > 0 && now.Sub(e.normalSince) >= a.StaleCapacityAfter
-		if e.capacity > 0 && (e.throughput > e.capacity+a.CapacityDeviations*1000*math.Sqrt(a.CapacityMinDeviation*e.capacity/1000) || stale) {
-			e.capacity = 0
-		}
-		growth := max(e.target*(math.Pow(a.IncreasePerSecond, delta)-1), a.MinIncreaseKbps*1000)
-		if e.capacity > 0 && e.target > a.NearCapacityRatio*e.capacity {
-			bitsPerFrame := e.target / a.NearCapacityFrameRate
-			packetBits := bitsPerFrame / math.Ceil(bitsPerFrame/float64(a.NearCapacityPacketBytes*8))
-			growth = max(a.MinNearCapacityIncreaseKbps*1000, packetBits/(2*(e.rtt.Seconds()+a.ResponseTimeOffset.Seconds()))) * delta
-		}
-		e.target = max(e.target, min(e.target+growth, a.ThroughputLimitFactor*e.throughput+a.ThroughputLimitOffsetKbps*1000))
-		e.state = "increase"
-	} else {
-		e.state = "hold"
+	e.sentRate = e.sent.rate(now.Sub(e.epoch).Microseconds(), a.ApplicationLimitedWindow.Microseconds())
+	applicationLimited := a.ApplicationLimitedRatio > 0 && e.sentRate < a.ApplicationLimitedRatio*e.target
+	if e.usage != "normal" || float64(e.lossFraction)/256 > be.Loss.DecreaseThresholdPercent/100 || applicationLimited {
+		e.normalSince = time.Time{}
+	} else if e.normalSince.IsZero() {
+		e.normalSince = now
 	}
-	e.target = min(max(e.target, e.minimum), e.maximum)
+	// Sustained normal delivery also lets us probe beyond a stale capacity estimate
+	stale := a.StaleCapacityAfter > 0 && !e.normalSince.IsZero() && now.Sub(e.normalSince) >= a.StaleCapacityAfter
+	e.aimd.update(e.usage, e.acked, e.hasAcked, now, applicationLimited, stale)
+}
+
+func (e *BandwidthEstimator) updatePacketsLost(lost, packets int64, now time.Time) {
+	if e.firstLossReport.IsZero() {
+		e.firstLossReport = now
+	}
+	expected := e.expectedSince + packets
+	if expected < int64(e.cfg.BandwidthEstimation.Loss.MinPackets) {
+		e.expectedSince, e.lostSince = expected, e.lostSince+lost
+		return
+	}
+	e.decreasedSinceFraction = false
+	e.lossFraction = int(min(max(e.lostSince+lost, 0)<<8/expected, 255))
+	e.lostSince, e.expectedSince = 0, 0
+	e.lastLossReport = now
+	e.updateEstimate(now)
+}
+
+func (e *BandwidthEstimator) updateEstimate(now time.Time) {
+	l := &e.cfg.BandwidthEstimation.Loss
+	if e.lossFraction == 0 && (e.firstLossReport.IsZero() || now.Sub(e.firstLossReport) < startPhase) {
+		next := e.lossTarget
+		if !math.IsInf(e.receiverLimit, 1) {
+			next = max(e.receiverLimit, next)
+		}
+		if !math.IsInf(e.delayLimit, 1) {
+			next = max(e.delayLimit, next)
+		}
+		if next != e.lossTarget {
+			e.minHistory = append(e.minHistory[:0], bitrateAt{now, e.lossTarget})
+			e.updateTargetBitrate(next)
+			return
+		}
+	}
+	for len(e.minHistory) > 0 && now.Sub(e.minHistory[0].at)+time.Millisecond > bweIncreaseInterval {
+		e.minHistory = e.minHistory[1:]
+	}
+	for len(e.minHistory) > 0 && e.lossTarget <= e.minHistory[len(e.minHistory)-1].rate {
+		e.minHistory = e.minHistory[:len(e.minHistory)-1]
+	}
+	e.minHistory = append(e.minHistory, bitrateAt{now, e.lossTarget})
+	if !e.lastLossReport.IsZero() && now.Sub(e.lastLossReport) < maxLossReportAge {
+		loss := float64(e.lossFraction) / 256
+		increaseBelow := l.IncreaseThresholdPercent / 100
+		// Chromium 149 skips the classic 2%/10% loss branch once LossBasedBweV2 is ready
+		// (send_side_bandwidth_estimation.cc), so moderate loss does not hold the increase.
+		if e.transportFed {
+			increaseBelow = l.DecreaseThresholdPercent / 100
+		}
+		if loss <= increaseBelow {
+			e.updateTargetBitrate(math.Floor(e.minHistory[0].rate*lossIncreaseFactor+.5) + lossIncreaseBps)
+			return
+		}
+		if loss > l.DecreaseThresholdPercent/100 && !e.decreasedSinceFraction && (e.lastLossDecrease.IsZero() || now.Sub(e.lastLossDecrease) >= l.DecreaseInterval+e.measuredRTT()) {
+			e.lastLossDecrease, e.decreasedSinceFraction = now, true
+			cut := math.Floor(e.lossTarget * (1 - l.DecreaseFactor*float64(e.lossFraction)/256))
+			if e.transportFed && e.hasAcked {
+				cut = max(cut, min(e.acked, e.lossTarget))
+			}
+			e.updateTargetBitrate(cut)
+			return
+		}
+	}
+	e.applyTargetLimits()
+}
+
+func (e *BandwidthEstimator) updateTargetBitrate(rate float64) {
+	e.lossTarget = max(min(rate, e.delayLimit, e.maximum), e.minimum)
+	e.target = max(e.minimum, min(e.lossTarget, e.receiverLimit))
+}
+
+func (e *BandwidthEstimator) applyTargetLimits() {
+	e.updateTargetBitrate(e.lossTarget)
+}
+
+func (e *BandwidthEstimator) setEncoderMinimum(rate float64) {
+	e.encoderMinimum = rate
+	e.minimum = max(e.configuredMinimum, congestionControllerMinBitrate, rate)
+	e.aimd.minimum = e.minimum
+	e.aimd.rate = max(e.aimd.rate, e.minimum)
+	e.target = max(e.minimum, min(e.lossTarget, e.receiverLimit))
 }
 
 func (e *BandwidthEstimator) GetTargetBitrate() int {
@@ -620,7 +1042,7 @@ func (e *BandwidthEstimator) OnTargetBitrateChange(f func(int)) {
 func (e *BandwidthEstimator) GetStats() map[string]any {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return map[string]any{"delayEstimate": e.modified, "delayThreshold": e.threshold, "usage": e.usage, "state": e.state, "delayTargetBitrate": int(e.target), "lossTargetBitrate": int(e.target), "averageLoss": e.loss, "throughput": e.throughput, "sentBitrate": e.sentRate}
+	return map[string]any{"delayEstimate": e.modified, "delayThreshold": e.threshold, "usage": e.usage, "state": e.aimd.state, "delayTargetBitrate": int(e.aimd.rate), "lossTargetBitrate": int(e.lossTarget), "averageLoss": float64(e.lossFraction) / 256, "throughput": e.acked, "sentBitrate": e.sentRate}
 }
 
 func (e *BandwidthEstimator) Close() error {

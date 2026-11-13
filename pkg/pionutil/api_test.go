@@ -33,10 +33,18 @@ func TestNewAPIWithInterceptorsFeedback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, feedback := range []string{"a=rtcp-fb:98 nack\r\n", "a=rtcp-fb:98 nack pli\r\n", "a=rtcp-fb:98 transport-cc\r\n"} {
-			if !strings.Contains(offer.SDP, feedback) {
-				t.Errorf("offer missing %q", feedback)
+		var feedback []string
+		for _, line := range strings.Split(offer.SDP, "\r\n") {
+			if strings.HasPrefix(line, "a=rtcp-fb:") {
+				feedback = append(feedback, line)
 			}
+		}
+		want := []string{"a=rtcp-fb:98 goog-remb", "a=rtcp-fb:98 transport-cc", "a=rtcp-fb:98 ccm fir", "a=rtcp-fb:98 nack", "a=rtcp-fb:98 nack pli"}
+		if strings.Join(feedback, "\n") != strings.Join(want, "\n") {
+			t.Errorf("offer feedback %q, want %q", feedback, want)
+		}
+		if !strings.Contains(offer.SDP, "a=rtpmap:99 rtx/90000\r\n") {
+			t.Errorf("offer without RTX on 99")
 		}
 	}
 }

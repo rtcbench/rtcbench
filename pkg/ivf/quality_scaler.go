@@ -2,6 +2,7 @@ package ivf
 
 import (
 	"math"
+	"slices"
 	"time"
 
 	"github.com/rtcbench/rtcbench/pkg/tuning"
@@ -114,46 +115,150 @@ func (q *qualityScaler) check(now time.Time) int {
 
 // frameDropper is libvpx's VP9 frame dropping (vp9_ratectrl.c vp9_rc_drop_frame) with
 // Chromium's encoder settings (libvpx_vp9_encoder.cc: a 500 ms initial, 600 ms optimal and
-// 1000 ms maximum buffer, dropping below a 30 % water mark). The buffer gains a frame's
-// share of the target per picture and pays the picture's bits; every picture is dropped while
-// the buffer is empty and every other one while it is below the mark. A recording's pictures
+// 1000 ms maximum buffer, dropping below a 30 % water mark). Each spatial and temporal layer's
+// buffer gains its share of the layer's target per frame and pays the frame's bits; in libvpx's
+// full-superframe mode a picture is dropped while any layer's buffer is at or below the mark,
+// one is encoded after two drops, key pictures never, and a base layer frame that would empty its
+// buffer is dropped after encoding. A recording's pictures
 // cannot be dropped, so the sender counts the ones libvpx would have dropped for the quality
 // scaler and sends them all.
 type frameDropper struct {
-	p                 tuning.FrameDropper
-	bitsOff           float64
-	decimation, count int
-	started           bool
+	p         tuning.FrameDropper
+	layers    [][3]rcBuffer
+	targets   []float64
+	dropCount int
+	pictures  int
+	started   bool
 }
 
-func (d *frameDropper) picture(targetBps float64, bits int, dur time.Duration) bool {
-	if !d.started {
-		d.bitsOff, d.started = d.p.InitialBuffer.Seconds()*targetBps, true
-	}
-	drop := d.bitsOff < 0
-	if !drop {
-		mark := d.p.DropThresholdPercent / 100 * d.p.OptimalBuffer.Seconds() * targetBps
-		if d.bitsOff > mark && d.decimation > 0 {
-			d.decimation--
-		} else if d.bitsOff <= mark && d.decimation == 0 {
-			d.decimation = 1
+type rcBuffer struct {
+	level, target, lastFrame float64
+}
+
+const (
+	maxConsecutiveDrops = 2
+	worstQIndex         = 208
+)
+
+func (s temporalShares) top() int {
+	for tl := len(s.frames) - 1; tl > 0; tl-- {
+		if s.frames[tl] > 0 {
+			return tl
 		}
-		if d.decimation > 0 {
-			if d.count > 0 {
-				d.count--
-				drop = true
-			} else {
-				d.count = d.decimation
+	}
+	return 0
+}
+
+func (d *frameDropper) frameBandwidth(sid, tl int, shares []temporalShares, picture time.Duration) float64 {
+	if sid >= len(shares) {
+		return 0
+	}
+	if _, frames := shares[sid].cumulative(tl); frames > 0 {
+		return d.layers[sid][tl].target * picture.Seconds() / frames
+	}
+	return 0
+}
+
+func (d *frameDropper) configure(targets []float64, shares []temporalShares, picture time.Duration) {
+	for len(d.layers) < len(targets) {
+		d.layers = append(d.layers, [3]rcBuffer{})
+	}
+	if d.started && slices.Equal(targets, d.targets) {
+		return
+	}
+	for sid := range d.layers {
+		target := 0.0
+		if sid < len(targets) {
+			target = targets[sid]
+		}
+		var layer temporalShares
+		if sid < len(shares) {
+			layer = shares[sid]
+		}
+		for tl := range d.layers[sid] {
+			b := &d.layers[sid][tl]
+			rate, _ := layer.cumulative(tl)
+			b.target = target * rate
+			if !d.started {
+				b.level = d.p.InitialBuffer.Seconds() * b.target
 			}
-		} else {
-			d.count = 0
+			b.level = min(b.level, d.p.MaxBuffer.Seconds()*b.target)
+		}
+		top := layer.top()
+		if bandwidth, last := d.frameBandwidth(sid, top, shares, picture), d.layers[sid][top].lastFrame; d.started && d.pictures > len(d.layers) && (bandwidth/3 > last/2 || bandwidth < last/2) {
+			for tl := range d.layers[sid] {
+				d.layers[sid][tl].level = d.p.OptimalBuffer.Seconds() * d.layers[sid][tl].target
+			}
 		}
 	}
-	d.bitsOff += targetBps * dur.Seconds()
-	if !drop {
-		d.bitsOff -= float64(bits)
+	d.targets = append(d.targets[:0], targets...)
+	d.started = true
+}
+
+func (d *frameDropper) fill(sid, tl int, shares []temporalShares, picture time.Duration) {
+	if sid >= len(shares) {
+		return
 	}
-	d.bitsOff = min(d.bitsOff, d.p.MaxBuffer.Seconds()*targetBps)
+	for i := tl; i <= shares[sid].top(); i++ {
+		b := &d.layers[sid][i]
+		b.level = min(b.level+d.frameBandwidth(sid, i, shares, picture), d.p.MaxBuffer.Seconds()*b.target)
+	}
+}
+
+func (d *frameDropper) belowMark(tl int) bool {
+	for sid := range d.layers {
+		if b := d.layers[sid][tl]; b.target > 0 && b.level <= d.p.DropThresholdPercent/100*d.p.OptimalBuffer.Seconds()*b.target {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *frameDropper) picture(targets []float64, shares []temporalShares, tid uint8, bits []int, key bool, baseQIndex int, picture time.Duration) bool {
+	d.configure(targets, shares, picture)
+	d.pictures++
+	if len(d.layers) == 0 {
+		return false
+	}
+	tl := min(int(tid), 2)
+	frameBits := func(sid int) float64 {
+		if sid < len(bits) {
+			return float64(bits[sid])
+		}
+		return 0
+	}
+	d.fill(0, tl, shares, picture)
+	drop := false
+	if !key {
+		if d.dropCount == maxConsecutiveDrops {
+			d.dropCount = 0
+		} else if d.p.DropThresholdPercent > 0 {
+			drop = d.belowMark(tl)
+		}
+		if !drop && baseQIndex < worstQIndex {
+			drop = d.layers[0][tl].level+d.frameBandwidth(0, tl, shares, picture)-frameBits(0) < 0
+		}
+	}
+	for sid := range d.layers {
+		if sid > 0 {
+			d.fill(sid, tl, shares, picture)
+		}
+		d.layers[sid][tl].lastFrame = d.frameBandwidth(sid, tl, shares, picture)
+		switch {
+		case d.layers[sid][tl].target == 0:
+		case drop:
+			b := &d.layers[sid][tl]
+			b.level = min(b.level, d.p.OptimalBuffer.Seconds()*b.target)
+		case sid < len(shares):
+			for i := tl; i <= shares[sid].top(); i++ {
+				b := &d.layers[sid][i]
+				b.level = min(b.level-frameBits(sid), d.p.MaxBuffer.Seconds()*b.target)
+			}
+		}
+	}
+	if drop {
+		d.dropCount++
+	}
 	return drop
 }
 

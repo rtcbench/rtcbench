@@ -59,23 +59,25 @@ func TestNACKRepairExpiresBoundsAndKeepsConnectionsSeparate(t *testing.T) {
 	for sequence := uint16(65000); sequence != 1000; sequence++ {
 		ObserveNACKRepair(attrs, 55, sequence, 99)
 	}
-	if len(r.streams[55].packets) > 1024 {
+	if len(r.streams[55].packets) > nackRepairHistory {
 		t.Fatalf("unbounded repair history: %d", len(r.streams[55].packets))
 	}
 	if _, stale := r.streams[55].packets[65000]; stale {
 		t.Fatal("repair history did not expire across sequence wrap")
 	}
-	r.streams[55].packets[999] = time.Now().Add(-3 * time.Second)
 	writes := 0
 	sink := interceptor.RTCPWriterFunc(func(_ []rtcp.Packet, _ interceptor.Attributes) (int, error) { writes++; return 1, nil })
-	packet := []rtcp.Packet{&rtcp.TransportLayerNack{MediaSSRC: 55, Nacks: []rtcp.NackPair{{PacketID: 999}}}}
-	if _, err := r.BindRTCPWriter(sink).Write(packet, nil); err != nil || writes != 1 {
+	repaired := []rtcp.Packet{&rtcp.TransportLayerNack{MediaSSRC: 55, Nacks: []rtcp.NackPair{{PacketID: 999}}}}
+	stale := []rtcp.Packet{&rtcp.TransportLayerNack{MediaSSRC: 55, Nacks: []rtcp.NackPair{{PacketID: 65000}}}}
+	if _, err := r.BindRTCPWriter(sink).Write(repaired, nil); err != nil || writes != 0 {
+		t.Fatal("repaired packet was NACKed again")
+	}
+	if _, err := r.BindRTCPWriter(sink).Write(stale, nil); err != nil || writes != 1 {
 		t.Fatal("expired repair suppressed a new NACK")
 	}
 	second, _ := (NACKRepairFactory{}).NewInterceptor("second")
 	defer second.Close()
-	ObserveNACKRepair(attrs, 55, 999, 99)
-	if _, err := second.BindRTCPWriter(sink).Write(packet, nil); err != nil || writes != 2 {
+	if _, err := second.BindRTCPWriter(sink).Write(repaired, nil); err != nil || writes != 2 {
 		t.Fatal("one connection's repair suppressed another connection")
 	}
 	r.UnbindRemoteStream(&interceptor.StreamInfo{SSRC: 55})
@@ -89,25 +91,88 @@ func TestNACKRepairExpiresBoundsAndKeepsConnectionsSeparate(t *testing.T) {
 	}
 }
 
-func TestNACKRepairEvictsOldestSequenceWhenTimestampsMatch(t *testing.T) {
-	instance, _ := (NACKRepairFactory{}).NewInterceptor("equal-timestamps")
+func TestNACKRepairOutlastsGeneratorRetries(t *testing.T) {
+	instance, _ := (NACKRepairFactory{}).NewInterceptor("retries")
 	r := instance.(*nackRepairInterceptor)
 	defer r.Close()
-	now := time.Now()
+	repair := interceptor.Attributes{nackRepairAttribute: r, webrtc.AttributeRtxSsrc: uint32(99)}
+	media := interceptor.Attributes{nackRepairAttribute: r}
+	ObserveNACKRepair(repair, 55, 100, 99)
+	writes := 0
+	writer := r.BindRTCPWriter(interceptor.RTCPWriterFunc(func(_ []rtcp.Packet, _ interceptor.Attributes) (int, error) { writes++; return 1, nil }))
+	nack := []rtcp.Packet{&rtcp.TransportLayerNack{MediaSSRC: 55, Nacks: []rtcp.NackPair{{PacketID: 100}}}}
+	for _, latest := range []uint16{612, 1124} {
+		ObserveNACKRepair(media, 55, latest, 99)
+		r.streams[55].swept = time.Time{}
+		ObserveNACKRepair(media, 55, latest, 99)
+		if _, err := writer.Write(nack, nil); err != nil || writes != 0 {
+			t.Fatalf("repair forgotten while %d newer packets are within the generator window", latest-100)
+		}
+	}
+	ObserveNACKRepair(media, 55, 1125, 99)
+	r.streams[55].swept = time.Time{}
+	ObserveNACKRepair(media, 55, 1125, 99)
+	if _, err := writer.Write(nack, nil); err != nil || writes != 1 {
+		t.Fatal("repair memory outlived its sequence window")
+	}
+}
+
+func TestNACKRepairDropsNACKsForRepairStreams(t *testing.T) {
+	instance, _ := (NACKRepairFactory{}).NewInterceptor("rtx")
+	r := instance.(*nackRepairInterceptor)
+	defer r.Close()
+	ObserveNACKRepair(interceptor.Attributes{nackRepairAttribute: r}, 55, 10, 99)
+	ObserveNACKRepair(interceptor.Attributes{nackRepairAttribute: r}, 55, 11, 0)
+	ObserveNACKRepair(interceptor.Attributes{nackRepairAttribute: r, webrtc.AttributeRtxSsrc: uint32(100)}, 56, 20, 0)
+	var written []rtcp.Packet
+	writer := r.BindRTCPWriter(interceptor.RTCPWriterFunc(func(packets []rtcp.Packet, _ interceptor.Attributes) (int, error) {
+		written = packets
+		return len(packets), nil
+	}))
+	media := &rtcp.TransportLayerNack{MediaSSRC: 55, Nacks: []rtcp.NackPair{{PacketID: 5}}}
+	unknown := &rtcp.TransportLayerNack{MediaSSRC: 77, Nacks: []rtcp.NackPair{{PacketID: 5}}}
+	pli := &rtcp.PictureLossIndication{MediaSSRC: 99}
+	packets := []rtcp.Packet{
+		&rtcp.TransportLayerNack{MediaSSRC: 99, Nacks: []rtcp.NackPair{{PacketID: 7}}},
+		media,
+		&rtcp.TransportLayerNack{MediaSSRC: 100, Nacks: []rtcp.NackPair{{PacketID: 8}}},
+		unknown,
+		pli,
+	}
+	if _, err := writer.Write(packets, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(written) != 3 || written[0].(*rtcp.TransportLayerNack).MediaSSRC != 55 || written[1] != unknown || written[2] != pli {
+		t.Fatalf("NACKs for repair streams reached the transport: %v", written)
+	}
+	written = nil
+	if _, err := writer.Write([]rtcp.Packet{&rtcp.TransportLayerNack{MediaSSRC: 100, Nacks: []rtcp.NackPair{{PacketID: 8}}}}, nil); err != nil || written != nil {
+		t.Fatal("RTCP batch of repair-stream NACKs was written")
+	}
+}
+
+func TestNACKRepairEvictsOldestSequence(t *testing.T) {
+	instance, _ := (NACKRepairFactory{}).NewInterceptor("eviction")
+	r := instance.(*nackRepairInterceptor)
+	defer r.Close()
 	const first uint16 = 65000
-	stream := &repairedStream{packets: make(map[uint16]time.Time), swept: now, seen: true}
-	for offset := uint16(0); offset < 1024; offset++ {
+	stream := &repairedStream{packets: make(map[uint16]struct{}), swept: time.Now(), seen: true}
+	for offset := uint16(0); offset < nackRepairHistory; offset++ {
 		stream.latest = first + offset
-		stream.packets[stream.latest] = now
+		stream.packets[stream.latest] = struct{}{}
 	}
 	r.streams[55] = stream
 	attrs := interceptor.Attributes{nackRepairAttribute: r, webrtc.AttributeRtxSsrc: uint32(99)}
 	ObserveNACKRepair(attrs, 55, stream.latest+1, 99)
 	if _, exists := stream.packets[first]; exists {
-		t.Fatal("oldest sequence retained when repair timestamps are equal")
+		t.Fatal("oldest sequence retained")
 	}
-	if len(stream.packets) != 1024 {
-		t.Fatalf("repair history size = %d, want 1024", len(stream.packets))
+	if len(stream.packets) != nackRepairHistory {
+		t.Fatalf("repair history size = %d, want %d", len(stream.packets), nackRepairHistory)
+	}
+	ObserveNACKRepair(attrs, 55, stream.latest, 99)
+	if len(stream.packets) != nackRepairHistory {
+		t.Fatalf("repeated repair evicted a sequence: %d", len(stream.packets))
 	}
 }
 

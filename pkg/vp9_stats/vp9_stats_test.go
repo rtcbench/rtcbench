@@ -10,6 +10,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 	"github.com/rtcbench/rtcbench/pkg/vp9"
 )
 
@@ -522,9 +523,10 @@ func TestFrameStatistics_DecoderFPS_WithLoss(t *testing.T) {
 
 	for f := 0; f < nFrames; f++ {
 		dropPacket := (f%10 == 5) // drop 1 packet in every 10th frame (at frame index 5, 15, 25, ...)
-		pd.P, pd.TID = 1, maxLayerTemporalID
+		pd.I, pd.M, pd.L, pd.PictureID = 1, 1, 1, uint16(f)
+		pd.P, pd.TID, pd.TL0PicIdx = 1, [4]uint8{0, 2, 1, 2}[f%4], uint8(f/4)
 		if f == 0 {
-			pd.P, pd.TID = 0, 0
+			pd.P = 0
 		}
 
 		for p := 0; p < ppf; p++ {
@@ -626,7 +628,7 @@ func TestFrameStatistics_FrameJitter_ChromiumSemantics(t *testing.T) {
 	stats.TakeSample(&sample)
 
 	want := float64(frameTimeUS - pktTimeUS)
-	if math.Abs(sample.FrameJitterUS-want) > 500 {
+	if math.Abs(sample.FrameJitterUS-want) > 1000 || math.Mod(sample.FrameJitterUS, 1000) != 0 {
 		t.Fatalf("expected Chromium-style FrameJitterUS ≈ %.0f, got %f", want, sample.FrameJitterUS)
 	}
 
@@ -661,7 +663,7 @@ func TestFrameStatistics_JitterFixedPointAndPacketReference(t *testing.T) {
 		stats.AcceptPacket(packet.arrivalUS, packet.seq, packet.timestamp, 100, &pd, false)
 		var sample VideoQualitySample
 		stats.TakeSample(&sample)
-		wantUS := float64(packet.frameQ4>>4) * 1_000_000 / 90_000
+		wantUS := float64((packet.frameQ4>>4)/90) * 1000
 		if stats.frameJitterQ4 != packet.frameQ4 || sample.FrameJitterUS != wantUS {
 			t.Fatalf("packet %d frame jitter: Q4=%d us=%f, want Q4=%d us=%f", i, stats.frameJitterQ4, sample.FrameJitterUS, packet.frameQ4, wantUS)
 		}
@@ -760,7 +762,9 @@ func TestFrameStatistics_FrameJitter_WithVariance(t *testing.T) {
 }
 
 func TestFrameStatistics_FrameCompleteness_SequenceGap(t *testing.T) {
-	stats := NewFrameStatistics(64)
+	r := tuning.Default().Receiver
+	r.ReorderHold = 200 * time.Millisecond
+	stats := NewTunedFrameStatistics(64, r)
 	pd := vp9.PayloadDescriptor{B: 1}
 	stats.AcceptPacket(1000, 0, 1000, 100, &pd, false)
 	pd.B, pd.E = 0, 1
@@ -777,8 +781,8 @@ func TestFrameStatistics_FrameCompleteness_SequenceGap(t *testing.T) {
 	}
 	pd.B, pd.E = 1, 0
 	stats.AcceptPacket(241100, 6, 11800, 100, &pd, false)
-	if stats.framesComplete != 2 || stats.framesLost != 1 {
-		t.Fatalf("after reorder deadline: complete=%d lost=%d", stats.framesComplete, stats.framesLost)
+	if stats.framesComplete != 1 || stats.framesLost != 2 || len(stats.pending) != 1 {
+		t.Fatalf("after reorder deadline: complete=%d lost=%d pending=%d", stats.framesComplete, stats.framesLost, len(stats.pending))
 	}
 }
 
@@ -1204,7 +1208,9 @@ func TestFrameStatistics_PictureAssemblyAudit(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			stats := NewFrameStatistics(32)
+			r := tuning.Default().Receiver
+			r.ReorderHold, r.MaxPendingPictures = 200*time.Millisecond, 32
+			stats := NewTunedFrameStatistics(32, r)
 			for f := 0; f < 300; f++ {
 				for arrival, packet := range tc.order {
 					pd := vp9.PayloadDescriptor{P: 1}
@@ -1254,8 +1260,9 @@ func TestFrameStatistics_BaseLossBreaksChain(t *testing.T) {
 	pd = vp9.PayloadDescriptor{P: 1, TID: 2, B: 1, E: 1}
 	stats.AcceptPacket(81000, 4, 8200, 100, &pd, true)
 	stats.AcceptPacket(241100, 5, 11800, 100, &pd, true)
-	if stats.framesComplete != 1 || stats.framesLost != 3 {
-		t.Fatalf("base loss did not break dependent pictures: complete=%d lost=%d", stats.framesComplete, stats.framesLost)
+	stats.Tick(10_241_100)
+	if stats.framesComplete != 1 || stats.framesLost != 0 || len(stats.pending) != 3 {
+		t.Fatalf("dependent pictures decoded or dropped while the base waits: complete=%d lost=%d pending=%d", stats.framesComplete, stats.framesLost, len(stats.pending))
 	}
 	pd.P, pd.TID = 0, 0
 	stats.AcceptPacket(281000, 6, 15400, 100, &pd, true)
@@ -1289,47 +1296,100 @@ func TestFrameStatistics_KeyframeRequestDelay(t *testing.T) {
 				t.Fatalf("request before 3 s after decoding: %v", requests)
 			}
 			stats.AcceptPacket(3041000, 5, 19000, 100, &pd, true)
-			stats.AcceptPacket(3240999, 6, 22600, 100, &pd, true)
 			if len(requests) != initialRequests+1 || requests[initialRequests] != 3041000000 {
-				t.Fatalf("request was not delayed or throttled: %v", requests)
+				t.Fatalf("request was not delayed: %v", requests)
 			}
-			stats.AcceptPacket(3241000, 7, 26200, 100, &pd, true)
-			if len(requests) != initialRequests+2 || requests[initialRequests+1] != 3241000000 {
-				t.Fatalf("request did not repeat after 200 ms: %v", requests)
+			stats.AcceptPacket(3241000, 6, 22600, 100, &pd, true)
+			stats.AcceptPacket(6040999, 7, 26200, 100, &pd, true)
+			if len(requests) != initialRequests+1 {
+				t.Fatalf("request repeated before the stall wait: %v", requests)
+			}
+			stats.AcceptPacket(6041000, 8, 29800, 100, &pd, true)
+			if len(requests) != initialRequests+2 || requests[initialRequests+1] != 6041000000 {
+				t.Fatalf("request did not repeat after 3 s: %v", requests)
 			}
 			pd.P = 0
-			stats.AcceptPacket(3441000, 8, 29800, 100, &pd, true)
+			stats.AcceptPacket(6241000, 9, 33400, 100, &pd, true)
 			pd.P = 1
-			stats.AcceptPacket(7441000, 9, 33400, 100, &pd, true)
-			if len(requests) != initialRequests+2 {
-				t.Fatalf("request after key picture recovery: %v", requests)
+			stats.AcceptPacket(9240999, 10, 37000, 100, &pd, true)
+			if len(requests) != initialRequests+2 || stats.framesComplete != 3 {
+				t.Fatalf("request after key picture recovery: complete=%d requests=%v", stats.framesComplete, requests)
 			}
 		})
 	}
 }
-
 func TestFrameStatistics_DecodableSpatialLayers(t *testing.T) {
-	stats := NewFrameStatistics(8)
-	pd := vp9.PayloadDescriptor{B: 1, E: 1, SSNumLayers: 3, SSResolutionPresent: 1,
+	ss := vp9.PayloadDescriptor{SSNumLayers: 3, SSResolutionPresent: 1,
 		SSWidths: [vp9.MaxSSLayers]uint16{480, 960, 1920}, SSHeights: [vp9.MaxSSLayers]uint16{270, 540, 1080}}
-	stats.AcceptPacket(500, 0, 500, 100, &pd, false)
-	pd.SID = 1
-	stats.AcceptPacket(600, 1, 500, 100, &pd, true)
-	pd.P, pd.SID = 1, 0
-	stats.AcceptPacket(1000, 2, 1000, 100, &pd, false)
-	pd.SID, pd.SSResolutionPresent = 1, 0
-	stats.AcceptPacket(1100, 3, 1000, 100, &pd, false)
-	pd.SID, pd.E = 2, 0
-	stats.AcceptPacket(1200, 4, 1000, 100, &pd, true)
-	pd.SID, pd.E = 0, 0
-	stats.AcceptPacket(201200, 5, 4600, 100, &pd, false)
-	var sample VideoQualitySample
-	stats.TakeSample(&sample)
-	if sample.FramesComplete != 2 || sample.FramesLost != 0 || sample.FrameSID != 1 || sample.FrameWidth != 960 || sample.FrameHeight != 540 {
-		t.Fatalf("partial picture did not use highest decodable SID: %+v", sample)
+	type layer struct {
+		sid, packets          int
+		predicted, interLayer bool
+	}
+	for _, tc := range []struct {
+		name     string
+		flexible bool
+		second   []layer
+		wantSID  int
+	}{
+		{"missing top layer", false, []layer{{0, 1, true, false}, {1, 1, true, true}, {2, 0, true, true}}, -1},
+		{"upper layer only", false, []layer{{1, 1, true, false}}, 1},
+		{"unreferenced lower layer lost", false, []layer{{0, 1, true, false}, {1, 0, true, false}, {2, 1, true, false}}, 2},
+		{"flexible upper layer only", true, []layer{{2, 1, true, false}}, 2},
+		{"flexible missing top layer", true, []layer{{0, 1, true, false}, {1, 0, true, true}}, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stats := NewFrameStatistics(8)
+			var seq uint16
+			send := func(picture int, l layer, last bool) {
+				pd := ss
+				pd.SSResolutionPresent = 0
+				if picture == 0 && l.sid == 0 {
+					pd = ss
+				}
+				pd.L, pd.SID, pd.TL0PicIdx = 1, uint8(l.sid), uint8(picture)
+				if tc.flexible {
+					pd.I, pd.M, pd.F, pd.PictureID = 1, 1, 1, uint16(picture)
+				}
+				if l.predicted {
+					pd.P = 1
+					if tc.flexible {
+						pd.NumRefs, pd.PDiff[0] = 1, 1
+					}
+				}
+				if l.interLayer {
+					pd.DBit = 1
+				}
+				pd.B = 1
+				pd.E = 0
+				if l.packets > 0 {
+					pd.E = 1
+				}
+				stats.AcceptPacket(int64(1000+picture*40000+l.sid*100), seq, uint32(1000+picture*3600), 100, &pd, last && l.packets > 0)
+				seq++
+				if l.packets == 0 {
+					seq++
+				}
+			}
+			for sid := 0; sid < 3; sid++ {
+				send(0, layer{sid, 1, false, false}, sid == 2)
+			}
+			for i, l := range tc.second {
+				send(1, l, i == len(tc.second)-1)
+			}
+			if tc.wantSID < 0 {
+				if stats.framesComplete != 1 || stats.framesLost != 0 || len(stats.pending) != 1 {
+					t.Fatalf("picture without its marked top layer was finalized: complete=%d lost=%d pending=%d", stats.framesComplete, stats.framesLost, len(stats.pending))
+				}
+				return
+			}
+			var sample VideoQualitySample
+			stats.TakeSample(&sample)
+			if sample.FramesComplete != 2 || sample.FramesLost != 0 || int(sample.FrameSID) != tc.wantSID || sample.FrameWidth != ss.SSWidths[tc.wantSID] || sample.FrameHeight != ss.SSHeights[tc.wantSID] {
+				t.Fatalf("decodable layers: %+v", sample)
+			}
+		})
 	}
 }
-
 func TestFrameStatistics_SpatialReferenceContinuity(t *testing.T) {
 	stats := NewFrameStatistics(64)
 	var seq uint16
@@ -1354,32 +1414,32 @@ func TestFrameStatistics_SpatialReferenceContinuity(t *testing.T) {
 		}
 		tl0++
 	}
-	assertSID := func(want uint8) {
-		t.Helper()
-		if stats.lastFrameSID != want || !stats.frameComplete[uint32(tl0-1)*22_500+1000] {
-			t.Fatalf("SID=%d readiness=%v, want complete SID=%d", stats.lastFrameSID, stats.spatialReady, want)
+	for i, step := range []struct {
+		prediction string
+		missingSID int
+		wantSID    int
+	}{
+		{"KKK", -1, 2},
+		{"PPP", 1, 2},
+		{"PPP", -1, -1},
+		{"K", -1, 0},
+		{"PPP", -1, -1},
+		{"PKK", -1, -1},
+		{"KKK", 1, 2},
+		{"PPP", -1, -1},
+		{"K", -1, 0},
+		{"KKK", -1, 2},
+		{"PPP", -1, 2},
+	} {
+		complete := stats.framesComplete
+		feed(step.prediction, step.missingSID)
+		timestamp := uint32(tl0-1)*22_500 + 1000
+		decodable, finalized := stats.frameComplete[timestamp]
+		if !finalized || decodable != (step.wantSID >= 0) || (step.wantSID >= 0 && (int(stats.lastFrameSID) != step.wantSID || stats.framesComplete != complete+1)) {
+			t.Fatalf("step %d %s: finalized=%v decodable=%v SID=%d readiness=%b, want SID %d", i, step.prediction, finalized, decodable, stats.lastFrameSID, stats.tl0Ready, step.wantSID)
 		}
 	}
-	feed("KKK", -1)
-	assertSID(2)
-	feed("PPP", 1)
-	feed("PPP", -1)
-	assertSID(0)
-	feed("K", -1)
-	feed("PPP", -1)
-	assertSID(0)
-	feed("PKK", -1)
-	assertSID(2)
-	complete := stats.framesComplete
-	feed("KKK", 1)
-	feed("PPP", -1)
-	if stats.framesComplete != complete || stats.framesLost != 2 {
-		t.Fatalf("incomplete key healed references: complete=%d lost=%d readiness=%v", stats.framesComplete, stats.framesLost, stats.spatialReady)
-	}
-	feed("K", -1)
-	assertSID(0)
 }
-
 func TestFrameStatistics_TL0ReferenceContinuity(t *testing.T) {
 	for _, tc := range []struct {
 		name                              string
@@ -1400,19 +1460,18 @@ func TestFrameStatistics_TL0ReferenceContinuity(t *testing.T) {
 			pd.P, pd.TID, pd.TL0PicIdx = 1, tc.tid, tc.nextTL0
 			pd.PictureID, pd.NumRefs, pd.PDiff = 1, 1, [3]uint8{1}
 			stats.AcceptPacket(41000, 1, 4600, 100, &pd, true)
-			if stats.framesComplete != tc.wantComplete || stats.framesLost != 2-tc.wantComplete {
-				t.Fatalf("complete=%d lost=%d readiness=%v", stats.framesComplete, stats.framesLost, stats.spatialReady)
+			if stats.framesComplete != tc.wantComplete || stats.framesLost != 0 {
+				t.Fatalf("complete=%d lost=%d readiness=%b", stats.framesComplete, stats.framesLost, stats.tl0Ready)
 			}
 			pd.P, pd.TID, pd.TL0PicIdx = 0, 0, tc.nextTL0+1
 			pd.PictureID, pd.NumRefs, pd.PDiff = 2, 0, [3]uint8{}
 			stats.AcceptPacket(81000, 2, 8200, 100, &pd, true)
-			if stats.framesComplete != tc.wantComplete+1 {
-				t.Fatal("complete base key did not recover reference continuity")
+			if stats.framesComplete != tc.wantComplete+1 || stats.framesLost != 2-tc.wantComplete || len(stats.pending) != 0 {
+				t.Fatalf("complete base key did not recover reference continuity: complete=%d lost=%d", stats.framesComplete, stats.framesLost)
 			}
 		})
 	}
 }
-
 func TestFrameStatistics_MissingEnhancementBeginPreservesBaseReference(t *testing.T) {
 	for _, firstLayerInfo := range []uint8{0, 1} {
 		t.Run(fmt.Sprintf("first_layer_info=%d", firstLayerInfo), func(t *testing.T) {
@@ -1426,7 +1485,7 @@ func TestFrameStatistics_MissingEnhancementBeginPreservesBaseReference(t *testin
 			pd.B, pd.TID, pd.TL0PicIdx = 1, 0, 8
 			stats.AcceptPacket(241100, 3, 8200, 100, &pd, true)
 			if stats.framesComplete != 2 || stats.framesLost != 1 {
-				t.Fatalf("enhancement loss broke base reference: complete=%d lost=%d readiness=%v", stats.framesComplete, stats.framesLost, stats.spatialReady)
+				t.Fatalf("enhancement loss broke base reference: complete=%d lost=%d readiness=%v", stats.framesComplete, stats.framesLost, stats.tl0Ready)
 			}
 		})
 	}
@@ -1448,19 +1507,23 @@ func TestFrameStatistics_ReorderedBeginPreservesLayerMetadata(t *testing.T) {
 }
 
 func TestFrameStatistics_PendingPictureLimit(t *testing.T) {
-	stats := NewFrameStatistics(8)
-	pd := vp9.PayloadDescriptor{P: 1, B: 1}
-	for i := 0; i < 100; i++ {
-		stats.AcceptPacket(1000+int64(i), uint16(i), uint32(i*3600), 100, &pd, false)
-		if len(stats.pending) > 32 || len(stats.frameComplete) > stats.bufferSize {
-			t.Fatalf("unbounded tracking: pending=%d finalized=%d", len(stats.pending), len(stats.frameComplete))
+	for _, maxPending := range []int{32, tuning.Default().Receiver.MaxPendingPictures} {
+		r := tuning.Default().Receiver
+		r.MaxPendingPictures = maxPending
+		stats := NewTunedFrameStatistics(8, r)
+		pd := vp9.PayloadDescriptor{P: 1, B: 1}
+		pictures := maxPending + 68
+		for i := 0; i < pictures; i++ {
+			stats.AcceptPacket(1000+int64(i), uint16(i), uint32(i*3600), 100, &pd, false)
+			if len(stats.pending) > maxPending || len(stats.frameComplete) > stats.bufferSize {
+				t.Fatalf("unbounded tracking: pending=%d finalized=%d", len(stats.pending), len(stats.frameComplete))
+			}
+		}
+		if stats.framesLost != 68 {
+			t.Fatalf("picture eviction at %d: lost=%d, want 68", maxPending, stats.framesLost)
 		}
 	}
-	if stats.framesLost != 68 {
-		t.Fatalf("picture eviction: lost=%d, want 68", stats.framesLost)
-	}
 }
-
 func TestFrameStatistics_ReorderedPictureCompletesBeforeDeadline(t *testing.T) {
 	stats := NewFrameStatistics(8)
 	pd := vp9.PayloadDescriptor{B: 1}
@@ -1515,8 +1578,14 @@ func TestFrameStatistics_CountsLateAndDuplicateBytes(t *testing.T) {
 	pd.SID = maxLayerSpatialID + 1
 	stats.AcceptPacket(2001000, 3, 10000, 500, &pd, true)
 	stats.TakeSample(&before)
+	if before.Sample.TotalBytes != 2700 || before.Sample.LastPacketClientReadTime != 2001000 || before.IntervalBitrate != 4000 || before.IntervalFPS != 0 || before.IntervalStartUS != 1001000 || before.IntervalEndUS != 2001000 {
+		t.Fatalf("invalid packet bytes were not counted: %+v", before)
+	}
+	before.Sample = after.Sample
+	before.IntervalBitrate, before.IntervalFPS = after.IntervalBitrate, after.IntervalFPS
+	before.IntervalStartUS, before.IntervalEndUS = after.IntervalStartUS, after.IntervalEndUS
 	if before.String() != after.String() {
-		t.Fatalf("invalid packet changed ingress stats: before=%s after=%s", after.String(), before.String())
+		t.Fatalf("invalid packet changed picture, jitter, or ring stats: before=%s after=%s", after.String(), before.String())
 	}
 }
 
@@ -1556,22 +1625,22 @@ func TestFrameStatistics_JoiningMidGOPWaitsForKeyPicture(t *testing.T) {
 	pd := vp9.PayloadDescriptor{P: 1, B: 1, SSNumLayers: 1, SSResolutionPresent: 1,
 		SSWidths: [vp9.MaxSSLayers]uint16{480}, SSHeights: [vp9.MaxSSLayers]uint16{270}}
 	stats.AcceptPacket(1000, 0, 1000, 100, &pd, false)
-	if len(requests) != 0 || stats.hasAssembledNonKey {
+	if len(requests) != 0 || stats.hasAssembledFrame {
 		t.Fatalf("first incomplete packet triggered startup request: %v", requests)
 	}
 	pd.B, pd.E = 0, 1
 	stats.AcceptPacket(1100, 1, 1000, 100, &pd, true)
 	if len(requests) != 1 || requests[0] != 1100000 {
-		t.Fatalf("first assembled non-key picture did not request a key picture immediately: %v", requests)
+		t.Fatalf("first assembled non-key frame did not request a key picture immediately: %v", requests)
 	}
 	pd.B = 1
-	stats.AcceptPacket(201099, 2, 19000, 100, &pd, true)
+	stats.AcceptPacket(200999, 2, 19000, 100, &pd, true)
 	if len(requests) != 1 {
-		t.Fatalf("startup request repeated before 200 ms: %v", requests)
+		t.Fatalf("startup timer fired before 200 ms after the first packet: %v", requests)
 	}
-	stats.AcceptPacket(201100, 3, 22600, 100, &pd, true)
-	if len(requests) != 2 || requests[1] != 201100000 {
-		t.Fatalf("startup request did not repeat after 200 ms: %v", requests)
+	stats.AcceptPacket(201000, 3, 22600, 100, &pd, true)
+	if len(requests) != 2 || requests[1] != 201000000 {
+		t.Fatalf("startup timer did not fire 200 ms after the first packet: %v", requests)
 	}
 	var sample VideoQualitySample
 	stats.TakeSample(&sample)
@@ -1589,7 +1658,6 @@ func TestFrameStatistics_JoiningMidGOPWaitsForKeyPicture(t *testing.T) {
 		t.Fatalf("complete key picture did not start decoding: sample=%+v requests=%v", sample, requests)
 	}
 }
-
 func TestFrameStatistics_StartupKeyframeRequestTimeout(t *testing.T) {
 	stats := NewFrameStatistics(32)
 	var requests []int64
@@ -1598,8 +1666,8 @@ func TestFrameStatistics_StartupKeyframeRequestTimeout(t *testing.T) {
 	for i := 0; i < 33; i++ {
 		stats.AcceptPacket(1000+int64(i)*1000, uint16(i), uint32(1000+i*3600), 100, &pd, false)
 	}
-	if len(requests) != 0 || stats.hasAssembledNonKey || stats.framesLost != 1 {
-		t.Fatalf("finalized incomplete picture triggered startup request: requests=%v lost=%d", requests, stats.framesLost)
+	if len(requests) != 0 || stats.hasAssembledFrame || stats.framesLost != 0 || len(stats.pending) != 33 {
+		t.Fatalf("incomplete pictures triggered a startup request: requests=%v lost=%d pending=%d", requests, stats.framesLost, len(stats.pending))
 	}
 	pd.B = 0
 	stats.AcceptPacket(200999, 33, 116200, 100, &pd, false)
@@ -1633,7 +1701,7 @@ func TestFrameStatistics_StartupKeyframeRequestAtZero(t *testing.T) {
 	}
 }
 
-func TestFrameStatistics_StartupKeyframeRequestBypassesPendingPicture(t *testing.T) {
+func TestFrameStatistics_StartupKeyframeRequestOnFirstAssembledFrame(t *testing.T) {
 	for _, tc := range []struct {
 		marker bool
 		key    bool
@@ -1649,23 +1717,22 @@ func TestFrameStatistics_StartupKeyframeRequestBypassesPendingPicture(t *testing
 				pd.P = 0
 			}
 			stats.AcceptPacket(41000, 1, 4600, 100, &pd, tc.marker)
-			wantRequest := int64(41000000)
-			if !tc.marker {
-				if len(requests) != 0 {
-					t.Fatalf("markerless picture assembled without a newer picture: %v", requests)
-				}
-				pd.P, pd.E = 1, 0
-				stats.AcceptPacket(42000, 2, 8200, 100, &pd, false)
-				wantRequest = 42000000
-			}
+			pd.P = 1
+			stats.AcceptPacket(42000, 2, 8200, 100, &pd, true)
 			if tc.key && len(requests) != 0 {
-				t.Fatalf("assembled key picture triggered an immediate startup request: %v", requests)
+				t.Fatalf("assembled key frame triggered an immediate startup request: %v", requests)
 			}
-			if !tc.key && (len(requests) != 1 || requests[0] != wantRequest) {
-				t.Fatalf("pending incomplete picture delayed startup request: %v", requests)
+			if !tc.key && (len(requests) != 1 || requests[0] != 41000000) {
+				t.Fatalf("first assembled delta frame did not request once at once: %v", requests)
+			}
+			if tc.key && tc.marker {
+				if stats.framesComplete != 2 || stats.framesLost != 1 || len(stats.pending) != 0 {
+					t.Fatalf("decodable key did not drop the incomplete picture: complete=%d lost=%d pending=%v", stats.framesComplete, stats.framesLost, stats.pendingOrder)
+				}
+				return
 			}
 			if stats.framesComplete != 0 || stats.framesLost != 0 || stats.pendingOrder[0] != 1000 {
-				t.Fatalf("startup request changed picture finalization: complete=%d lost=%d pending=%v", stats.framesComplete, stats.framesLost, stats.pendingOrder)
+				t.Fatalf("undecodable pictures changed finalization: complete=%d lost=%d pending=%v", stats.framesComplete, stats.framesLost, stats.pendingOrder)
 			}
 		})
 	}

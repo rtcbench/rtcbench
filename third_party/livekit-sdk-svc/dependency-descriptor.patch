@@ -17,7 +17,7 @@
  }
  
 +// WithDependencyDescriptor makes the publisher offer the dependency descriptor header
-+// extension for video, as Chromium does; an SFU that finds it tracks and selects SVC layers
++// extension for video, as the LiveKit web client does; an SFU that finds it tracks and selects SVC layers
 +// from it, so every video track published must then carry it.
 +func WithDependencyDescriptor() ConnectOption {
 +	return func(p *signalling.ConnectParams) {

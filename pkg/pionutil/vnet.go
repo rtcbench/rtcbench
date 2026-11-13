@@ -2,7 +2,7 @@ package pionutil
 
 import (
 	"fmt"
-	"sync"
+	"net"
 	"time"
 
 	"github.com/pion/transport/v4/vnet"
@@ -19,15 +19,22 @@ type ImpairmentProfile struct {
 	Seed         int64
 }
 
-var virtualIPMu sync.Mutex
-var virtualIPCounter = uint32(10)
+const (
+	virtualIPBase  = 198<<24 | 18<<16
+	virtualIPHosts = 1<<17 - 2
+)
 
-func allocateVirtualIP() string {
-	virtualIPMu.Lock()
-	defer virtualIPMu.Unlock()
-	n := virtualIPCounter
-	virtualIPCounter++
-	return fmt.Sprintf("203.0.113.%d", n)
+func (r *ImpairmentRouter) allocateVirtualIP() string {
+	r.virtualIPMu.Lock()
+	defer r.virtualIPMu.Unlock()
+	server := net.ParseIP(r.serverIP)
+	for {
+		n := uint32(virtualIPBase + 1 + r.nextVirtualIP)
+		r.nextVirtualIP = (r.nextVirtualIP + 1) % virtualIPHosts
+		if ip := net.IPv4(byte(n>>24), byte(n>>16), byte(n>>8), byte(n)); !ip.Equal(server) {
+			return ip.String()
+		}
+	}
 }
 
 func buildParticipantNet(router *vnet.Router, virtualIP string) (*vnet.Net, error) {

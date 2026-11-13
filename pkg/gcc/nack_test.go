@@ -76,11 +76,10 @@ func TestNACKRetransmissionGetsFreshTWCCAndEstimatorHistory(t *testing.T) {
 		t.Fatalf("retransmission reused transport sequence: original=%d retransmit=%d", firstSequence, secondSequence)
 	}
 	estimator.mu.Lock()
-	firstSent, firstOK := estimator.history[firstSequence]
-	secondSent, secondOK := estimator.history[secondSequence]
-	count := len(estimator.sent)
+	firstSent, secondSent := estimator.history.get(int64(firstSequence)), estimator.history.get(int64(secondSequence))
+	count := len(estimator.sent.points[estimator.sent.head:])
 	estimator.mu.Unlock()
-	if !firstOK || !secondOK || firstSent.size != secondSent.size || count != 2 {
+	if firstSent == nil || secondSent == nil || firstSent.size != secondSent.size || count != 2 {
 		t.Fatalf("retransmission bypassed send accounting: first=%+v second=%+v count=%d", firstSent, secondSent, count)
 	}
 }

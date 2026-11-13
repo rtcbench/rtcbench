@@ -144,11 +144,11 @@ func (l *Ladder) add(path string) error {
 		}
 		for n := range e.shares {
 			tid := TemporalLayerID(picture, n+1)
-			bytes := 0
-			for sid, sub := range subs {
-				bytes += len(sub.Data)
-				e.shares[n][sid].rate[tid] += float64(bytes)
-				e.shares[n][sid].frames[tid]++
+			for _, sub := range subs {
+				if sub.Index < len(e.shares[n]) {
+					e.shares[n][sub.Index].rate[tid] += float64(len(sub.Data))
+					e.shares[n][sub.Index].frames[tid]++
+				}
 			}
 		}
 		picture++
@@ -306,34 +306,69 @@ func (f *inflation) factor() float64 {
 }
 
 // overshoot is Chromium's EncoderBitrateAdjuster (encoder_bitrate_adjuster.cc) with an
-// EncoderOvershootDetector (encoder_overshoot_detector.cc) per temporal layer: bits leak at
-// the layer's share of the adjusted target, and a picture's excess over its ideal size that
-// the backlog already held counts as overshoot. The encoder target is divided by the
-// rate-weighted mean factor over 3 s, clamped to [1, 2], and by 1.2 for the first 30
-// pictures after the layer layout changes. Chromium gives the adjuster no headroom
+// EncoderOvershootDetector (encoder_overshoot_detector.cc) per spatial and temporal layer: bits leak at
+// the layer's share of the adjusted target, and a layer frame's excess over its ideal size that
+// the backlog already held counts as overshoot. Each spatial layer's target is divided by its
+// rate-weighted mean factor over 3 s, clamped to [1, 2] and to the layer's minimum, and by 1.2 for
+// the first 30 layer frames after the layer layout changes. Chromium gives the adjuster no headroom
 // (video_send_stream_impl.cc passes the encoder target as the link allocation). The
 // layer shares are the recording's own, so pictures on target count only their bursts.
 type overshoot struct {
-	layers, sinceLayout int
-	temporal            [3]overshootDetector
-	shares              temporalShares
-	window              time.Duration
-	layoutFrames        int
-	layoutFactor        float64
+	spatial      []spatialOvershoot
+	layers       int
+	sinceLayout  int
+	window       time.Duration
+	layoutFrames int
+	layoutFactor float64
+}
+
+type spatialOvershoot struct {
+	temporal [3]overshootDetector
+	shares   temporalShares
 }
 
 func newOvershoot(t tuning.Encoder) overshoot {
 	return overshoot{window: t.OvershootWindow, layoutFrames: t.LayoutChangeFrames, layoutFactor: t.LayoutChangeFactor}
 }
 
+func (o *overshoot) reset() {
+	*o = overshoot{window: o.window, layoutFrames: o.layoutFrames, layoutFactor: o.layoutFactor}
+}
+
 type temporalShares struct {
 	rate, frames [3]float64
 }
 
-func (o *overshoot) configure(shares temporalShares) {
-	if o.shares != shares {
-		*o = overshoot{shares: shares, window: o.window, layoutFrames: o.layoutFrames, layoutFactor: o.layoutFactor}
+func (s temporalShares) cumulative(tid int) (rate, frames float64) {
+	for i := 0; i <= tid && i < len(s.rate); i++ {
+		rate += s.rate[i]
+		frames += s.frames[i]
 	}
+	return rate, frames
+}
+
+func (o *overshoot) grow(layers int) {
+	for len(o.spatial) < layers {
+		o.spatial = append(o.spatial, spatialOvershoot{})
+	}
+}
+
+func (o *overshoot) configure(shares []temporalShares) {
+	o.grow(len(shares))
+	for sid, s := range shares {
+		o.spatial[sid].shares = s
+	}
+}
+
+func (o *overshoot) layout(layers int) {
+	if layers == o.layers {
+		return
+	}
+	o.grow(layers)
+	for sid := min(layers, o.layers); sid < len(o.spatial); sid++ {
+		o.spatial[sid].temporal = [3]overshootDetector{}
+	}
+	o.layers, o.sinceLayout = layers, 0
 }
 
 type overshootDetector struct {
@@ -348,28 +383,85 @@ type factorSample struct {
 	factor float64
 }
 
-func (o *overshoot) add(now time.Time, layers int, tid uint8, bytes int, adjusted float64, picture time.Duration) {
-	if layers != o.layers {
-		o.layers, o.sinceLayout, o.temporal = layers, 0, [3]overshootDetector{}
+func (d *overshootDetector) leak(now time.Time) {
+	if !d.last.IsZero() && d.target > 0 {
+		d.backlog = max(0, d.backlog-d.target*now.Sub(d.last).Seconds())
 	}
+	d.last = now
+}
+
+func (d *overshootDetector) cull(now time.Time, window time.Duration) {
+	for len(d.factors) > 0 && now.Sub(d.factors[0].at) > window {
+		d.sum = max(0, d.sum-d.factors[0].factor)
+		d.factors = d.factors[1:]
+	}
+}
+
+func (d *overshootDetector) setTarget(now time.Time, target float64) {
+	if d.target > 0 {
+		d.leak(now)
+	} else if target > 0 {
+		*d = overshootDetector{last: now}
+	}
+	d.target = target
+}
+
+func (o *overshoot) adjust(now time.Time, allocation, minimum []float64) []float64 {
+	o.layout(len(allocation))
+	adjusted := make([]float64, len(allocation))
+	for sid, rate := range allocation {
+		factor := o.factor(now, sid)
+		floor := 0.0
+		if sid < len(minimum) {
+			floor = minimum[sid]
+		}
+		if floor > 0 && rate > 0 && floor < rate {
+			factor = min(factor, rate/floor)
+		}
+		adjusted[sid] = min(rate/factor, rate)
+		sp := &o.spatial[sid]
+		for tl := range sp.temporal {
+			sp.temporal[tl].setTarget(now, adjusted[sid]*sp.shares.rate[tl])
+		}
+	}
+	return adjusted
+}
+
+func (o *overshoot) factor(now time.Time, sid int) float64 {
+	if o.sinceLayout < o.layoutFrames {
+		return min(max(o.layoutFactor, 1), 2)
+	}
+	sp := &o.spatial[sid]
+	u := 0.0
+	for tl := range sp.temporal {
+		d := &sp.temporal[tl]
+		d.cull(now, o.window)
+		if sp.shares.rate[tl] == 0 {
+			continue
+		}
+		if len(d.factors) == 0 {
+			u = o.layoutFactor
+			break
+		}
+		u += sp.shares.rate[tl] * d.sum / float64(len(d.factors))
+	}
+	return min(max(u, 1), 2)
+}
+
+func (o *overshoot) add(now time.Time, sid int, tid uint8, bytes int, picture time.Duration) {
 	o.sinceLayout++
-	for i := range o.temporal {
-		d := &o.temporal[i]
-		if !d.last.IsZero() {
-			d.backlog = max(0, d.backlog-d.target*now.Sub(d.last).Seconds())
-		}
-		d.last, d.target = now, adjusted*o.shares.rate[i]
-		for len(d.factors) > 0 && now.Sub(d.factors[0].at) > o.window {
-			d.sum -= d.factors[0].factor
-			d.factors = d.factors[1:]
-		}
-	}
-	tl := min(int(tid), len(o.temporal)-1)
-	d := &o.temporal[tl]
-	if o.shares.frames[tl] == 0 {
+	if sid >= len(o.spatial) {
 		return
 	}
-	ideal := d.target * picture.Seconds() / o.shares.frames[tl]
+	sp := &o.spatial[sid]
+	tl := min(int(tid), len(sp.temporal)-1)
+	d := &sp.temporal[tl]
+	d.leak(now)
+	d.cull(now, o.window)
+	if sp.shares.frames[tl] == 0 {
+		return
+	}
+	ideal := d.target * picture.Seconds() / sp.shares.frames[tl]
 	if ideal <= 0 {
 		return
 	}
@@ -387,31 +479,55 @@ func (o *overshoot) add(now time.Time, layers int, tid uint8, bytes int, adjuste
 	d.sum += factor
 }
 
-func (o *overshoot) factor(layers int) float64 {
-	if layers != o.layers || o.sinceLayout < o.layoutFrames {
-		return o.layoutFactor
-	}
-	u := 0.0
-	for i, d := range o.temporal {
-		if o.shares.rate[i] == 0 {
-			continue
-		}
-		if len(d.factors) == 0 {
-			return o.layoutFactor
-		}
-		u += o.shares.rate[i] * d.sum / float64(len(d.factors))
-	}
-	return min(max(u, 1), 2)
-}
-
 // encoderTarget is Chromium's encoder target (rtp_video_sender.cc OnBitrateUpdated): the
 // network target less per-packet overhead at the target's packet rate, then less the share
-// of sent bytes that were retransmissions (FecControllerDefault, at most half).
-func encoderTarget(target int, retransmissionShare float64, t tuning.Encoder) int {
+// of sent bytes that were retransmissions (FecControllerDefault, at most half), then less the
+// packetization overhead of the last second (at most half).
+func encoderTarget(target int, retransmissionShare, packetizationBps float64, t tuning.Encoder) int {
 	overhead := float64(t.PacketOverheadBytes)
 	packets := math.Ceil(float64(target) / 8 / (svcMTU + overhead))
 	payload := float64(target) - packets*overhead*8
-	return max(0, int(payload*(1-min(retransmissionShare, t.MaxRetransmissionShare))))
+	encoder := max(0, payload*(1-min(retransmissionShare, t.MaxRetransmissionShare)))
+	return int(encoder - min(max(packetizationBps, 0), encoder/2))
+}
+
+type rateSample struct {
+	at    time.Time
+	bytes float64
+}
+
+type rateWindow struct {
+	samples []rateSample
+	sum     float64
+	first   time.Time
+}
+
+func (w *rateWindow) erase(now time.Time) {
+	for len(w.samples) > 0 && now.Sub(w.samples[0].at) >= time.Second {
+		w.sum -= w.samples[0].bytes
+		w.samples = w.samples[1:]
+	}
+}
+
+func (w *rateWindow) add(now time.Time, bytes int) {
+	w.erase(now)
+	if w.first.IsZero() {
+		w.first = now
+	}
+	w.samples = append(w.samples, rateSample{now, float64(bytes)})
+	w.sum += float64(bytes)
+}
+
+func (w *rateWindow) rate(now time.Time) float64 {
+	w.erase(now)
+	if w.first.IsZero() || len(w.samples) == 0 {
+		return 0
+	}
+	active := min(now.Sub(w.first).Truncate(time.Millisecond)+time.Millisecond, time.Second)
+	if active <= time.Millisecond || len(w.samples) <= 1 && active < time.Second {
+		return 0
+	}
+	return w.sum * 8 / active.Seconds()
 }
 
 type sendSample struct {

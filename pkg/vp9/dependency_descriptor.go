@@ -54,6 +54,16 @@ func dtis(s string) []DecodeTargetIndication {
 // L3T3Structure is Chromium's ScalabilityStructureL3T3::DependencyStructure
 // (scalability_structure_full_svc.cc) with the spatial layers' resolutions.
 func L3T3Structure(widths, heights []uint16) *FrameDependencyStructure {
+	var resolutions [][2]int
+	if len(widths) == 3 && len(heights) == 3 {
+		for i := range 3 {
+			resolutions = append(resolutions, [2]int{int(widths[i]), int(heights[i])})
+		}
+	}
+	return l3t3Structure(resolutions)
+}
+
+func l3t3Structure(resolutions [][2]int) *FrameDependencyStructure {
 	t := func(sid, tid int, d string, chains []int, fdiffs ...int) FrameDependencyTemplate {
 		return FrameDependencyTemplate{SpatialID: sid, TemporalID: tid, DTIs: dtis(d), FrameDiffs: fdiffs, ChainDiffs: chains}
 	}
@@ -79,12 +89,21 @@ func L3T3Structure(widths, heights []uint16) *FrameDependencyStructure {
 			0xE: t(2, 2, "--------D", []int{11, 10, 9}, 3, 1),
 		},
 	}
-	if len(widths) == 3 && len(heights) == 3 {
-		for i := range 3 {
-			s.Resolutions = append(s.Resolutions, [2]int{int(widths[i]), int(heights[i])})
+	s.Resolutions = slices.Clone(resolutions)
+	return s
+}
+
+func (s *FrameDependencyStructure) equal(o *FrameDependencyStructure) bool {
+	if s.NumDecodeTargets != o.NumDecodeTargets || s.NumChains != o.NumChains || !slices.Equal(s.DecodeTargetProtectedByChain, o.DecodeTargetProtectedByChain) || !slices.Equal(s.Resolutions, o.Resolutions) || len(s.Templates) != len(o.Templates) {
+		return false
+	}
+	for i, t := range s.Templates {
+		u := o.Templates[i]
+		if t.SpatialID != u.SpatialID || t.TemporalID != u.TemporalID || !slices.Equal(t.DTIs, u.DTIs) || !slices.Equal(t.FrameDiffs, u.FrameDiffs) || !slices.Equal(t.ChainDiffs, u.ChainDiffs) {
+			return false
 		}
 	}
-	return s
+	return true
 }
 
 var errDescriptor = errors.New("vp9: invalid dependency descriptor")
