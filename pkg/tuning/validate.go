@@ -48,19 +48,29 @@ func (t WebRTC) Validate() error {
 
 	b := t.BandwidthEstimation
 	c.atLeast("bandwidthEstimation.startBitrateKbps", float64(b.StartBitrateKbps), 0)
-	c.positive("bandwidthEstimation.minBitrateKbps", float64(b.MinBitrateKbps))
+	c.atLeast("bandwidthEstimation.minBitrateKbps", float64(b.MinBitrateKbps), 0)
 	if b.MaxBitrateKbps != 0 {
-		c.atLeast("bandwidthEstimation.maxBitrateKbps", float64(b.MaxBitrateKbps), float64(b.MinBitrateKbps))
+		c.atLeast("bandwidthEstimation.maxBitrateKbps", float64(b.MaxBitrateKbps), float64(max(b.MinBitrateKbps, 5)))
 	}
 	c.duration("bandwidthEstimation.initialRTT", b.InitialRTT, false)
 	c.duration("bandwidthEstimation.feedbackHistory", b.FeedbackHistory, false)
-	c.duration("bandwidthEstimation.throughputWindow", b.ThroughputWindow, false)
+
+	tp := b.Throughput
+	c.atLeast("bandwidthEstimation.throughput.windowPackets", float64(tp.WindowPackets), 2)
+	c.atLeast("bandwidthEstimation.throughput.maxWindowPackets", float64(tp.MaxWindowPackets), float64(tp.WindowPackets))
+	c.between("bandwidthEstimation.throughput.requiredPackets", float64(tp.RequiredPackets), 2, float64(tp.WindowPackets))
+	c.duration("bandwidthEstimation.throughput.minWindowDuration", tp.MinWindowDuration, false)
+	if tp.MaxWindowDuration < tp.MinWindowDuration {
+		c.fail("bandwidthEstimation.throughput.maxWindowDuration", "at least minWindowDuration", tp.MaxWindowDuration)
+	}
 
 	ia := b.InterArrival
 	c.duration("bandwidthEstimation.interArrival.sendTimeGroupLength", ia.SendTimeGroupLength, false)
 	c.duration("bandwidthEstimation.interArrival.burstDeltaThreshold", ia.BurstDeltaThreshold, true)
 	c.duration("bandwidthEstimation.interArrival.maxBurstDuration", ia.MaxBurstDuration, true)
 	c.duration("bandwidthEstimation.interArrival.arrivalTimeOffsetThreshold", ia.ArrivalTimeOffsetThreshold, false)
+	c.atLeast("bandwidthEstimation.interArrival.reorderedResetThreshold", float64(ia.ReorderedResetThreshold), 1)
+	c.duration("bandwidthEstimation.interArrival.streamTimeout", ia.StreamTimeout, false)
 
 	tl := b.Trendline
 	c.atLeast("bandwidthEstimation.trendline.windowSize", float64(tl.WindowSize), 2)
@@ -90,16 +100,25 @@ func (t WebRTC) Validate() error {
 	if !(a.Beta > 0 && a.Beta <= 1) {
 		c.fail("bandwidthEstimation.aimd.beta", "greater than 0 and at most 1", a.Beta)
 	}
-	c.duration("bandwidthEstimation.aimd.minDecreaseInterval", a.MinDecreaseInterval, true)
+	c.atLeast("bandwidthEstimation.aimd.decreaseOffsetKbps", a.DecreaseOffsetKbps, 0)
+	c.duration("bandwidthEstimation.aimd.minReductionInterval", a.MinReductionInterval, true)
+	if a.MaxReductionInterval < a.MinReductionInterval {
+		c.fail("bandwidthEstimation.aimd.maxReductionInterval", "at least minReductionInterval", a.MaxReductionInterval)
+	}
 	c.atLeast("bandwidthEstimation.aimd.capacityDeviations", a.CapacityDeviations, 0)
 	c.atLeast("bandwidthEstimation.aimd.capacityMinDeviation", a.CapacityMinDeviation, 0)
+	c.atLeast("bandwidthEstimation.aimd.capacityMaxDeviation", a.CapacityMaxDeviation, a.CapacityMinDeviation)
+	c.between("bandwidthEstimation.aimd.capacitySampleWeight", a.CapacitySampleWeight, 0, 1)
 	c.duration("bandwidthEstimation.aimd.staleCapacityAfter", a.StaleCapacityAfter, true)
 	c.between("bandwidthEstimation.aimd.applicationLimitedRatio", a.ApplicationLimitedRatio, 0, 1)
+	c.duration("bandwidthEstimation.aimd.applicationLimitedWindow", a.ApplicationLimitedWindow, false)
 
 	l := b.Loss
-	c.duration("bandwidthEstimation.loss.window", l.Window, false)
+	c.atLeast("bandwidthEstimation.loss.minPackets", float64(l.MinPackets), 1)
+	c.between("bandwidthEstimation.loss.increaseThresholdPercent", l.IncreaseThresholdPercent, 0, l.DecreaseThresholdPercent)
 	c.between("bandwidthEstimation.loss.decreaseThresholdPercent", l.DecreaseThresholdPercent, 0, 100)
 	c.between("bandwidthEstimation.loss.decreaseFactor", l.DecreaseFactor, 0, 1)
+	c.duration("bandwidthEstimation.loss.decreaseInterval", l.DecreaseInterval, true)
 
 	p := t.Pacing
 	c.positive("pacing.factor", p.Factor)
@@ -107,6 +126,7 @@ func (t WebRTC) Validate() error {
 	c.atLeast("pacing.maxBurstBytes", float64(p.MaxBurstBytes), 0)
 	c.duration("pacing.maxDebt", p.MaxDebt, false)
 	c.duration("pacing.maxQueueTime", p.MaxQueueTime, false)
+	c.duration("pacing.paddingDuration", p.PaddingDuration, false)
 
 	r := t.Retransmission
 	c.between("retransmission.maxNacksPerPacket", float64(r.MaxNacksPerPacket), 0, 65535)
@@ -132,6 +152,11 @@ func (t WebRTC) Validate() error {
 	c.duration("encoder.overshootWindow", e.OvershootWindow, false)
 	c.atLeast("encoder.layoutChangeFrames", float64(e.LayoutChangeFrames), 0)
 	c.atLeast("encoder.layoutChangeFactor", e.LayoutChangeFactor, 1)
+	switch e.DegradationPreference {
+	case MaintainFramerate, MaintainResolution, Balanced, MaintainFramerateAndResolution:
+	default:
+		c.fail("encoder.degradationPreference", fmt.Sprintf("one of %s, %s, %s or %s", MaintainFramerate, MaintainResolution, Balanced, MaintainFramerateAndResolution), e.DegradationPreference)
+	}
 	fd := e.FrameDropper
 	c.duration("encoder.frameDropper.initialBuffer", fd.InitialBuffer, true)
 	c.duration("encoder.frameDropper.optimalBuffer", fd.OptimalBuffer, true)

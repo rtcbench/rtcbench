@@ -27,9 +27,11 @@ const (
 	// from a track. Shared across all plugins.
 	DefaultTrackBufferSize = 1500
 
-	// DefaultPLIMinIntervalNS is the minimum nanoseconds between PLI sends
-	// (100 ms). Shared across all plugins.
-	DefaultPLIMinIntervalNS = 100_000_000
+	// DefaultPLIMinIntervalNS is the minimum nanoseconds between PLI sends.
+	// Shared across all plugins.
+	DefaultPLIMinIntervalNS = 0
+
+	rtxHeaderBytes = 2
 
 	DefaultSampleInterval = time.Second
 )
@@ -232,7 +234,11 @@ loop:
 			continue
 		}
 		gcc.ObserveNACKRepair(attributes, pkt.SSRC, pkt.SequenceNumber, uint32(v.track.RtxSSRC()))
-		vp9FrameStats.RecordPacketArrival(clientReadTime)
+		_, recovered := attributes[webrtc.AttributeRtxSsrc]
+		payloadBytes := len(pkt.Payload)
+		if recovered {
+			payloadBytes += rtxHeaderBytes
+		}
 
 		if seq != 0 && pkt.SequenceNumber != seq+1 {
 			v.pub.IncrError(vp9_stats.ErrViewerSeqNoJumpID)
@@ -242,6 +248,7 @@ loop:
 		seq = pkt.SequenceNumber
 
 		if int(pkt.PayloadType) != vp9RTPPayloadType || len(pkt.Payload) == 0 {
+			vp9FrameStats.AcceptBytes(clientReadTime, payloadBytes)
 			vp9FrameStats.Tick(clientReadTime)
 			if lastSampleTime != 0 && sampleIntervalUS > 0 && clientReadTime-lastSampleTime >= sampleIntervalUS {
 				publishSample()
@@ -251,6 +258,7 @@ loop:
 
 		if err = vp9.ParseVP9PayloadDescriptor(pkt.Payload, &vp9PayloadDesc); err != nil {
 			v.pub.IncrError(vp9_stats.ErrViewerParseVP9PayloadID)
+			vp9FrameStats.AcceptBytes(clientReadTime, payloadBytes)
 			continue
 		}
 		packetsInSample++
@@ -258,7 +266,11 @@ loop:
 			lastSampleTime = clientReadTime
 		}
 
-		vp9FrameStats.AcceptPacket(clientReadTime, pkt.SequenceNumber, pkt.Timestamp, len(pkt.Payload), &vp9PayloadDesc, pkt.Marker)
+		if recovered {
+			vp9FrameStats.AcceptRecoveredPacket(clientReadTime, pkt.SequenceNumber, pkt.Timestamp, payloadBytes, &vp9PayloadDesc, pkt.Marker)
+		} else {
+			vp9FrameStats.AcceptPacket(clientReadTime, pkt.SequenceNumber, pkt.Timestamp, payloadBytes, &vp9PayloadDesc, pkt.Marker)
+		}
 
 		// TODO: map[uint32]*vp9.IvfSegmenter to split by SSRC
 		if v.ivf != nil {

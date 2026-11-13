@@ -1,11 +1,19 @@
 package ivf
 
 import (
+	"context"
 	"math"
+	"os"
+	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/pion/rtp"
+	"github.com/pion/webrtc/v4"
+	"github.com/rtcbench/rtcbench/pkg/log"
 	"github.com/rtcbench/rtcbench/pkg/tuning"
+	"github.com/rtcbench/rtcbench/pkg/vp9"
 )
 
 func tuned(change func(*tuning.WebRTC)) *tuning.WebRTC {
@@ -241,5 +249,198 @@ func TestPacerBurstCappedAtMaxBurstSize(t *testing.T) {
 	p2.onSent(now, 1212, rate)
 	if when := p2.nextSendTime(now, rate); when.Equal(now) {
 		t.Fatalf("expected pure pacing to delay the second packet")
+	}
+}
+
+func runSVC(t *testing.T, cfg SVCConfig, superframe []byte, target int, d time.Duration) []probeWirePacket {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	source := NewMemSource(&PreloadedCameras{Files: [][]Frame{{{superframe, 40 * time.Millisecond}}}})
+	track, err := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP9, ClockRate: 90000}, "video", "svc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := &probeTrackContext{packets: make(chan probeWirePacket, 100000)}
+	if _, err := track.Bind(binding); err != nil {
+		t.Fatal(err)
+	}
+	go SVCLoopIntoTrackUntil(ctx, log.NewRegistry(nil, nil).NewLogger("ivf", ""), track, source, cfg, func() int { return target })
+	time.Sleep(d)
+	cancel()
+	synctest.Wait()
+	var packets []probeWirePacket
+	for len(binding.packets) > 0 {
+		packets = append(packets, <-binding.packets)
+	}
+	return packets
+}
+
+func maxSID(t *testing.T, packets []probeWirePacket) int {
+	t.Helper()
+	top := -1
+	for _, p := range packets {
+		var desc vp9.PayloadDescriptor
+		if err := vp9.ParseVP9PayloadDescriptor(p.payload, &desc); err != nil {
+			t.Fatal(err)
+		}
+		top = max(top, int(desc.SID))
+	}
+	return top
+}
+
+var threeLayerKey = BuildSuperframe([][]byte{{0x82, 0x49, 0x83, 0x42, 0, 0, 0, 0, 0}, {0x87, 0, 0, 0, 0}, {0x87, 0, 0, 0, 0}})
+
+func TestLayerCountFollowsTheEncoderTarget(t *testing.T) {
+	cfg := SVCConfig{NumSpatialLayers: 3, NumTemporalLayers: 1, TargetBitrateBps: 3_500_000, LayerBitratesBps: []int{200_000, 800_000, 2_500_000},
+		Tuning: tuned(func(t *tuning.WebRTC) { t.Layers.Hysteresis = 1 })}
+	for _, tc := range []struct{ target, want int }{{1_000_000, 0}, {1_060_000, 1}, {3_600_000, 1}, {3_700_000, 2}} {
+		synctest.Test(t, func(t *testing.T) {
+			if got := maxSID(t, runSVC(t, cfg, threeLayerKey, tc.target, 200*time.Millisecond)); got != tc.want {
+				t.Fatalf("at %d bps: top SID %d want %d", tc.target, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHysteresisOneIsChromiumsRule(t *testing.T) {
+	cfg := SVCConfig{NumSpatialLayers: 3, NumTemporalLayers: 3, TargetBitrateBps: 3_500_000, LayerBitratesBps: []int{200_000, 800_000, 2_500_000},
+		Tuning: tuned(func(t *tuning.WebRTC) { t.Layers.Hysteresis = 1 })}
+	starts := LayerStartBitrates(cfg)
+	for bps := 0; bps <= 5_000_000; bps += 10_000 {
+		for last := 0; last <= 3; last++ {
+			if got, want := selectSpatialLayers(bps, cfg, last), max(1, findNumEnabledLayers(bps, starts)); bps > 0 && got != want {
+				t.Fatalf("at %d bps after %d layers: %d, want SvcRateAllocator's %d", bps, last, got, want)
+			}
+		}
+	}
+}
+
+func TestRTPStartsAtRandomValues(t *testing.T) {
+	cfg := SVCConfig{NumSpatialLayers: 1, NumTemporalLayers: 1, TargetBitrateBps: 1_000_000}
+	key := BuildSuperframe([][]byte{{0x82, 0x49, 0x83, 0x42, 0, 0, 0, 0, 0}})
+	var firsts []rtp.Header
+	for range 2 {
+		synctest.Test(t, func(t *testing.T) {
+			packets := runSVC(t, cfg, key, 1_000_000, 100*time.Millisecond)
+			if len(packets) < 2 {
+				t.Fatal("no packets")
+			}
+			first := packets[0].header
+			if first.SequenceNumber < 1 || first.SequenceNumber > 0x7fff {
+				t.Fatalf("sequence number %d outside 1..32767", first.SequenceNumber)
+			}
+			if next := packets[1].header; next.SequenceNumber != first.SequenceNumber+1 || next.Timestamp != first.Timestamp+3600 {
+				t.Fatalf("second packet %d/%d after %d/%d", next.SequenceNumber, next.Timestamp, first.SequenceNumber, first.Timestamp)
+			}
+			firsts = append(firsts, first)
+		})
+	}
+	if firsts[0].SequenceNumber == firsts[1].SequenceNumber && firsts[0].Timestamp == firsts[1].Timestamp {
+		t.Fatalf("two senders started at the same sequence number and timestamp: %+v", firsts)
+	}
+}
+
+func TestPacerChargesWholePackets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		frame := make([]byte, 5000)
+		copy(frame, []byte{0x82, 0x49, 0x83, 0x42, 0, 0, 0, 0, 0})
+		cfg := SVCConfig{NumSpatialLayers: 1, NumTemporalLayers: 1, TargetBitrateBps: 1_000_000,
+			Tuning: tuned(func(t *tuning.WebRTC) { t.Pacing.BurstInterval = 0 })}
+		packets := runSVC(t, cfg, BuildSuperframe([][]byte{frame}), 1_000_000, 30*time.Millisecond)
+		if len(packets) < 4 {
+			t.Fatalf("%d packets", len(packets))
+		}
+		for i := 1; i < 4; i++ {
+			want := time.Duration(float64((len(packets[i-1].payload)+tuning.Default().Encoder.PacketOverheadBytes)*8) / 1_100_000 * float64(time.Second))
+			if gap := packets[i].at.Sub(packets[i-1].at); gap < want || gap > want+time.Microsecond {
+				t.Fatalf("packet %d %v after the previous, want %v", i, gap, want)
+			}
+		}
+	})
+}
+
+func TestMediaQueueSizesTheWholeQueue(t *testing.T) {
+	q := mediaQueue{transportOverhead: 38}
+	start := time.Unix(0, 0)
+	for _, at := range []time.Time{start, start, start.Add(40 * time.Millisecond), start.Add(40 * time.Millisecond)} {
+		q.push(&rtp.Packet{Payload: make([]byte, 1000)}, at)
+	}
+	if q.bytes != 4*1038 {
+		t.Fatalf("queue size %d", q.bytes)
+	}
+	if got := q.averageAge(start.Add(100 * time.Millisecond)); got != 80*time.Millisecond {
+		t.Fatalf("average age %v want 80ms", got)
+	}
+	q.pop()
+	q.pop()
+	if got := q.averageAge(start.Add(100 * time.Millisecond)); got != 60*time.Millisecond || q.bytes != 2*1038 {
+		t.Fatalf("after two leave: age %v size %d", got, q.bytes)
+	}
+	if got, want := newPacer(tuning.Default().Pacing).rate(100_000, q.bytes, q.averageAge(start.Add(1900*time.Millisecond))), 2*1038*8*1000/140; got != want {
+		t.Fatalf("the queue's average wait sets the drain rate: %d", got)
+	}
+}
+
+func familyLadder(t *testing.T) (*Ladder, string) {
+	t.Helper()
+	dir := t.TempDir()
+	recording := filepath.Join(dir, "recording.ivf")
+	writeFamilyIVF(t, recording, 64, 32, 'r', 480, 270, 800, 3000, 8000)
+	ladder := filepath.Join(dir, "ladder")
+	if err := os.Mkdir(ladder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFamilyIVF(t, filepath.Join(ladder, "a.ivf"), 64, 32, 'a', 480, 270, 600, 1500)
+	writeFamilyIVF(t, filepath.Join(ladder, "s.ivf"), 64, 32, 's', 320, 180, 400, 1000)
+	writeFamilyIVF(t, filepath.Join(ladder, "t.ivf"), 64, 32, 't', 320, 180, 500, 1200, 2400)
+	l, err := LoadLadder(recording, ladder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l, recording
+}
+
+func TestQualityScalerFollowsDegradationPreference(t *testing.T) {
+	l, _ := familyLadder(t)
+	for preference, scales := range map[string]bool{
+		tuning.MaintainFramerate:              true,
+		tuning.Balanced:                       true,
+		tuning.MaintainResolution:             false,
+		tuning.MaintainFramerateAndResolution: false,
+	} {
+		cfg := SVCConfig{NumSpatialLayers: 3, NumTemporalLayers: 3, Ladder: l, Tuning: tuned(func(t *tuning.WebRTC) { t.Encoder.DegradationPreference = preference })}
+		if s := newSVCSender(nil, nil, NewMemSource(&PreloadedCameras{}), cfg, nil); (s.scaler != nil) != scales {
+			t.Errorf("%s: quality scaler %v, want %v", preference, s.scaler != nil, scales)
+		}
+	}
+}
+
+func TestPadUpToFollowsTheResolutionFamily(t *testing.T) {
+	l, recording := familyLadder(t)
+	frames, err := loadOneFile(recording)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := SVCConfig{NumSpatialLayers: 3, NumTemporalLayers: 3, TargetBitrateBps: 2_832_000, Ladder: l, Pad: func(int) int { return 0 }}
+	cfg.PaddingBitrateBps = PadUpToBitrate(cfg)
+	if want := 3_398_400; cfg.PaddingBitrateBps != want {
+		t.Fatalf("pad-up-to %d want %d", cfg.PaddingBitrateBps, want)
+	}
+	s := newSVCSender(log.NewRegistry(nil, nil).NewLogger("ivf", ""), nil, NewMemSource(&PreloadedCameras{Files: [][]Frame{frames}}), cfg, func() int { return 3_000_000 })
+	now := time.Unix(0, 0)
+	if _, retry, ok := s.picture(now, now); retry || !ok {
+		t.Fatal("first picture failed")
+	}
+	s.scaler.frames, s.scaler.nextCheck = 1000, time.Time{}
+	s.scaler.high = expFilter{decay: s.scaler.high.decay, value: 250, set: true}
+	if _, retry, ok := s.picture(now.Add(time.Second/30), now.Add(time.Second/30)); retry || !ok {
+		t.Fatal("second picture failed")
+	}
+	if s.family != 180 {
+		t.Fatalf("the scaler did not step down: family %d", s.family)
+	}
+	if want := 1_180_800; s.pad.upTo != want {
+		t.Fatalf("pad-up-to after the step %d want %d", s.pad.upTo, want)
 	}
 }

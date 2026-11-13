@@ -3,6 +3,7 @@ package pionutil
 import (
 	"fmt"
 	"net"
+	"sync"
 	"sync/atomic"
 
 	"github.com/pion/dtls/v3"
@@ -35,6 +36,9 @@ type ImpairmentRouter struct {
 	router   *vnet.Router
 	proxy    *impairmentProxy
 	serverIP string
+
+	virtualIPMu   sync.Mutex
+	nextVirtualIP uint32
 }
 
 func NewImpairmentRouter(serverIP string, serverPort int) (*ImpairmentRouter, error) {
@@ -180,25 +184,15 @@ func NewAPI(clientIP string, vp9PT uint8, opts ...Option) (*webrtc.API, error) {
 	m := &webrtc.MediaEngine{}
 	if err := m.RegisterCodec(webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{
-			MimeType:    webrtc.MimeTypeVP9,
-			ClockRate:   90000,
-			SDPFmtpLine: "profile-id=0",
+			MimeType:     webrtc.MimeTypeVP9,
+			ClockRate:    90000,
+			SDPFmtpLine:  "profile-id=0",
+			RTCPFeedback: videoRTCPFeedback(),
 		},
 		PayloadType: webrtc.PayloadType(vp9PT),
 	}, webrtc.RTPCodecTypeVideo); err != nil {
 		return nil, fmt.Errorf("register VP9 codec: %w", err)
 	}
-	rtxPT := webrtc.PayloadType(99)
-	if rtxPT == webrtc.PayloadType(vp9PT) {
-		rtxPT = 100
-	}
-	if err := m.RegisterCodec(webrtc.RTPCodecParameters{
-		RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: "video/rtx", ClockRate: 90000, SDPFmtpLine: fmt.Sprintf("apt=%d", vp9PT)},
-		PayloadType:        rtxPT,
-	}, webrtc.RTPCodecTypeVideo); err != nil {
-		return nil, fmt.Errorf("register VP9 RTX codec: %w", err)
-	}
-	m.RegisterFeedback(webrtc.RTCPFeedback{Type: webrtc.TypeRTCPFBTransportCC}, webrtc.RTPCodecTypeVideo)
 	m.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{
 		URI: "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
 	}, webrtc.RTPCodecTypeVideo)
@@ -220,12 +214,30 @@ func NewAPI(clientIP string, vp9PT uint8, opts ...Option) (*webrtc.API, error) {
 	if cfg.keyframeRequested != nil {
 		registry.Add(gcc.KeyframeRequestInterceptor{Requested: cfg.keyframeRequested})
 	}
-	m.RegisterFeedback(webrtc.RTCPFeedback{Type: "nack"}, webrtc.RTPCodecTypeVideo)
-	m.RegisterFeedback(webrtc.RTCPFeedback{Type: "nack", Parameter: "pli"}, webrtc.RTPCodecTypeVideo)
+	rtxPT := webrtc.PayloadType(99)
+	if rtxPT == webrtc.PayloadType(vp9PT) {
+		rtxPT = 100
+	}
+	if err := m.RegisterCodec(webrtc.RTPCodecParameters{
+		RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: "video/rtx", ClockRate: 90000, SDPFmtpLine: fmt.Sprintf("apt=%d", vp9PT)},
+		PayloadType:        rtxPT,
+	}, webrtc.RTPCodecTypeVideo); err != nil {
+		return nil, fmt.Errorf("register VP9 RTX codec: %w", err)
+	}
 	apiOpts = append(apiOpts, webrtc.WithInterceptorRegistry(registry))
 	apiOpts = append(apiOpts, cfg.extraOpts...)
 
 	return webrtc.NewAPI(apiOpts...), nil
+}
+
+func videoRTCPFeedback() []webrtc.RTCPFeedback {
+	return []webrtc.RTCPFeedback{
+		{Type: webrtc.TypeRTCPFBGoogREMB},
+		{Type: webrtc.TypeRTCPFBTransportCC},
+		{Type: webrtc.TypeRTCPFBCCM, Parameter: "fir"},
+		{Type: webrtc.TypeRTCPFBNACK},
+		{Type: webrtc.TypeRTCPFBNACK, Parameter: "pli"},
+	}
 }
 
 func ReadSenderRTCP(sender *webrtc.RTPSender) {
@@ -273,7 +285,7 @@ func buildImpairmentNet(b *ImpairmentBinding) (*vnet.Net, error) {
 	if b == nil || b.Router == nil || b.Profile == nil {
 		return nil, fmt.Errorf("impairment binding requires Router and Profile")
 	}
-	virtualIP := allocateVirtualIP()
+	virtualIP := b.Router.allocateVirtualIP()
 	b.Router.proxy.registerProfile(virtualIP, b.Profile)
 
 	clientNet, err := buildParticipantNet(b.Router.router, virtualIP)

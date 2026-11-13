@@ -28,8 +28,22 @@ LADDER="${5:-}"
 ENCODER="${VP9_SVC_ENCODER:-vp9_spatial_svc_encoder}"
 JOBS="${SVC_ENCODER_JOBS:-4}"
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo "SVC_ENCODER_JOBS must be positive" >&2; exit 1; }
-(( BITRATE > 1000 )) || { echo "bitrate_kbps must exceed the lower layers' 1000 kbps" >&2; exit 1; }
-TOP=$((BITRATE - 1000))
+(( BITRATE >= 1425 )) || { echo "bitrate_kbps must reach the third layer's 1425 kbps start rate" >&2; exit 1; }
+read -r L0 L1 L2 < <(awk -v total="$BITRATE" 'BEGIN {
+    f = .55; d = 1 + f + f * f; t = total * 1000
+    split("257000 879000 3367000", top)
+    r[1] = f * f * t / d; r[2] = f * t / d; r[3] = t - r[1] - r[2]
+    excess = 0
+    for (i = 1; i <= 3; i++) {
+        x = r[i] + excess; excess = 0
+        if (x > top[i]) { excess = x - top[i]; x = top[i] }
+        out[i] = int(x / 1000 + .5)
+    }
+    print out[1], out[2], out[3]
+}')
+temporal_rates() {
+    awk -v r="$1" 'BEGIN { d = 1 + .55 + .55 * .55; printf "%d,%d,%d", int(r / d), int(r * (1 + .55 * .55) / d), r }'
+}
 
 if [ -f "$IVF" ] && { [ -z "$LADDER" ] || [ -f "$LADDER/.complete" ]; }; then
     echo "exists: $IVF ($(du -h "$IVF" | cut -f1))"
@@ -68,11 +82,11 @@ if [ ! -f "$IVF" ]; then
     # The example defaults to 3600 frames; allow it to reach the input's EOF.
     "$ENCODER" "$Y4M" -o "$work/recording.ivf" \
         --frames=4294967295 \
-        --target-bitrate="$BITRATE" \
+        --target-bitrate="$((L0 + L1 + L2))" \
         --min-q=2,2,2 --max-q=52,52,52 \
-        --rc-end-usage=1 --lag-in-frames=0 --drop-frame=0 \
+        --rc-end-usage=1 --lag-in-frames=0 --drop-frame=0 --aqmode=1 \
         --spatial-layers=3 --temporal-layers=3 --temporal-layering-mode=3 \
-        --bitrates="100,150,200,400,600,800,$((TOP/2)),$((TOP*3/4)),$TOP" \
+        --bitrates="$(temporal_rates "$L0"),$(temporal_rates "$L1"),$(temporal_rates "$L2")" \
         --scale-factors=1/4,1/2,1/1 --inter-layer-pred=0 \
         --kf-dist=32 --speed=8 --threads=2 \
         -w 1920 -h 1080 --timebase="1/$FPS"
@@ -87,18 +101,18 @@ mkdir "$ladder_work/output"
 name="$(basename "$IVF" .ivf)"
 pids=()
 # encode_rows <y4m> <width> <height> <name suffix> reads rows of total_kbps and the spatial layer
-# rates in kbps from stdin; temporal layers take 50/75/100 % of each.
+# rates in kbps from stdin; temporal layers take 54.0/70.3/100 % of each.
 encode_rows() {
     local y4m=$1 w=$2 h=$3 suffix=$4 total s0 s1 s2
     while read -r total s0 s1 s2; do
         # Steps are ~1.08x apart; leave out those within a step of the recording itself.
         (( total * 108 <= BITRATE * 100 )) || continue
         layers=3 scales=1/4,1/2,1/1 q=2,2,2 qmax=52,52,52 sum=$((s0 + s1))
-        rates="$((s0/2)),$((s0*3/4)),$s0,$((s1/2)),$((s1*3/4)),$s1"
+        rates="$(temporal_rates "$s0"),$(temporal_rates "$s1")"
         if [ "$s2" = - ]; then
             layers=2 scales=1/4,1/2 q=2,2 qmax=52,52
         else
-            rates="$rates,$((s2/2)),$((s2*3/4)),$s2"
+            rates="$rates,$(temporal_rates "$s2")"
             sum=$((sum + s2))
         fi
         # libvpx will not start when the layer rates add up to more than the target.
@@ -106,7 +120,7 @@ encode_rows() {
             --frames=4294967295 \
             --target-bitrate="$sum" \
             --min-q="$q" --max-q="$qmax" \
-            --rc-end-usage=1 --lag-in-frames=0 --drop-frame=0 \
+            --rc-end-usage=1 --lag-in-frames=0 --drop-frame=0 --aqmode=1 \
             --spatial-layers="$layers" --temporal-layers=3 --temporal-layering-mode=3 \
             --bitrates="$rates" \
             --scale-factors="$scales" --inter-layer-pred=0 \

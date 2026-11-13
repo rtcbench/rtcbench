@@ -3,6 +3,7 @@ package ivf
 import (
 	"context"
 	"math"
+	"math/rand/v2"
 	"sync/atomic"
 	"time"
 
@@ -23,8 +24,9 @@ type SVCConfig struct {
 	TargetBitrateBps  int      // encoding bitrate for the full layer set (used for layer selection)
 	LayerBitratesBps  []int
 	Tuning            *tuning.WebRTC
+	Extensions        vp9.HeaderExtensions
 	// PaddingBitrateBps pads up to min(it, target) through Pad; see PadUpToBitrate. Pad is
-	// called every picture and returns the padding and retransmissions sent since its last call.
+	// called at least once a picture and returns the padding and retransmissions sent since its last call.
 	PaddingBitrateBps int
 	Pad               func(bytes int) int
 	// Ladder replaces the frame source with encodings of the recording at other rates,
@@ -49,6 +51,8 @@ const (
 	svcMTU                     = 1200
 	DefaultSVCTargetBitrateBps = 3_500_000
 	rtpHeaderBytes             = 12
+	rtpExtensionBytes          = 8
+	maxInitialSequenceNumber   = 0x7fff
 )
 
 // TemporalLayerID returns the temporal layer ID for a given frame index
@@ -102,243 +106,461 @@ func SVCLoopIntoTrackUntil(
 	targetBitrate func() int, // may be nil
 ) {
 	defer src.Close()
-	payloader := &vp9.SVCPayloader{
-		Config: vp9.SVCLayerConfig{
-			NumSpatialLayers:  cfg.NumSpatialLayers,
-			NumTemporalLayers: cfg.NumTemporalLayers,
-			Widths:            cfg.Widths,
-			Heights:           cfg.Heights,
-		},
-	}
-
-	var seqNo uint16
-	var rtpTS uint32
-	frameIdx := 0
+	s := newSVCSender(l, track, src, cfg, targetBitrate)
 	nextTime := time.Now()
-	var lastKeyframeRequest time.Time
-
-	numActive := 0
-	t := cfg.tuning()
-	pc := newPacer(t.Pacing)
-	pad := &padder{upTo: cfg.PaddingBitrateBps, maxDebt: t.Pacing.MaxDebt}
-	var ladder *ladderSource
-	over := newOvershoot(t.Encoder)
-	var inflated inflation
-	var sends sendWindow
-	if cfg.Ladder != nil {
-		ladder = cfg.Ladder.newSource()
-		src = ladder
-	}
-	// Chromium's quality scaler lowers the capture resolution when the encoder's quantizer
-	// runs high; a ladder encoded at more than one resolution lets the sender follow it.
-	var scaler *qualityScaler
-	dropper := frameDropper{p: t.Encoder.FrameDropper}
-	family := 0
-	if ladder != nil {
-		family = cfg.Ladder.encodings[len(cfg.Ladder.encodings)-1].base
-		if len(cfg.Ladder.families) > 1 {
-			scaler = newQualityScaler(time.Now(), t.Encoder.QualityScaler)
-		}
-	}
-
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		default:
 		}
-
-		if cfg.KeyframeRequested != nil && cfg.KeyframeRequested.Swap(false) {
-			now := time.Now()
-			if skipper, ok := src.(interface{ SkipToKeyframe() bool }); ok && now.Sub(lastKeyframeRequest) >= t.Keyframes.MinInterval {
-				lastKeyframeRequest = now
-				skipper.SkipToKeyframe()
-			}
-		}
-		data, dur, err := src.NextFrame()
-		if err != nil {
-			l.Errorf("[ivf-svc] NextFrame: %v", err)
-			timer := time.NewTimer(2 * time.Second)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
+		now := time.Now()
+		s.keyframes.poll(now)
+		if !now.Before(nextTime) {
+			dur, retry, ok := s.picture(now, nextTime)
+			switch {
+			case !ok:
 				return
-			case <-timer.C:
-			}
-			nextTime = time.Now()
-			continue
-		}
-
-		subFrames, err := vp9.ParseSuperframe(data)
-		if err != nil {
-			l.Errorf("[ivf-svc] ParseSuperframe: %v", err)
-			time.Sleep(2 * time.Second)
-			nextTime = time.Now()
-			continue
-		}
-
-		isKeyPicture := len(subFrames) > 0 && isRawKeyframe(subFrames[0].Data)
-		if isKeyPicture {
-			frameIdx = 0
-		}
-		tid := TemporalLayerID(frameIdx, cfg.NumTemporalLayers)
-
-		target := cfg.TargetBitrateBps
-		if targetBitrate != nil {
-			target = targetBitrate()
-		}
-		wanted := cfg.NumSpatialLayers
-		if targetBitrate != nil {
-			wanted = selectSpatialLayers(target, cfg, numActive)
-			if ladder != nil {
-				wanted = selectFromStarts(target, cfg.Ladder.startsFor(family), cfg, numActive)
-			}
-		}
-		if numActive == 0 || wanted < numActive || isKeyPicture {
-			numActive = wanted
-		}
-		if ladder != nil {
-			enc := cfg.Ladder.encodings[ladder.encoding]
-			over.configure(enc.shares[max(1, min(3, cfg.NumTemporalLayers))-1][min(numActive, len(enc.rates))-1])
-		}
-		if ladder != nil && isKeyPicture {
-			// Chromium's encoder holds its output to the target less overhead and retransmissions,
-			// divided by how far it overshot. The encoding that, at its inflated rate, fits that
-			// budget stands in for it.
-			budget := float64(encoderTarget(target, sends.retransmissionShare(), t.Encoder)) / over.factor(numActive) / inflated.factor()
-			if subFrames, err = vp9.ParseSuperframe(ladder.use(cfg.Ladder.encodingFor(numActive, int(budget), family))); err != nil {
-				l.Errorf("[ivf-svc] ParseSuperframe: %v", err)
-				return
-			}
-			if enc := cfg.Ladder.encodings[ladder.encoding]; len(enc.heights) > 0 {
-				payloader.Config.Widths, payloader.Config.Heights = enc.widths, enc.heights
-				over.configure(enc.shares[max(1, min(3, cfg.NumTemporalLayers))-1][min(numActive, len(enc.rates))-1])
-			}
-			l.Debugf("[ivf-svc] target %d encoder %d overshoot %.2f inflation %.2f budget %.0f: %d layers of %dp at %d bps",
-				target, encoderTarget(target, sends.retransmissionShare(), t.Encoder), over.factor(numActive), inflated.factor(), budget, numActive, family*4, cfg.Ladder.rate(ladder.encoding, numActive))
-		}
-		baseLayers := numActive
-		payloader.Config.NumSpatialLayers = numActive
-		maxSID := uint8(numActive - 1)
-
-		var allPkts []*rtp.Packet
-		var sent [][]byte
-		frameBytes := 0
-		encodedBytes := 0
-		for _, sf := range subFrames {
-			sid := uint8(sf.Index)
-			if sid > maxSID {
-				continue
-			}
-
-			isLastSL := sid >= maxSID || sf.Index == len(subFrames)-1
-			encodedBytes += len(sf.Data)
-			sent = append(sent, sf.Data)
-
-			payloads := payloader.PayloadSVC(svcMTU, sf.Data, vp9.SVCFrameInfo{
-				SID:        sid,
-				TID:        tid,
-				IsKeyframe: isKeyPicture,
-			})
-
-			for i, payload := range payloads {
-				pkt := &rtp.Packet{
-					Header: rtp.Header{
-						Version:        2,
-						SequenceNumber: seqNo,
-						Timestamp:      rtpTS,
-						Marker:         i == len(payloads)-1 && isLastSL,
-					},
-					Payload: payload,
-				}
-				allPkts = append(allPkts, pkt)
-				frameBytes += len(payload) + rtpHeaderBytes
-				seqNo++
-			}
-		}
-
-		for _, pkt := range allPkts {
-			if targetBitrate != nil {
-				target = targetBitrate()
-			}
-			rate := pc.rate(target, frameBytes, time.Since(nextTime))
-			if wait := time.Until(pc.nextSendTime(time.Now(), rate)); wait > 0 {
-				timer := time.NewTimer(wait)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
+			case retry:
+				if !sleepUntil(ctx, time.Now().Add(2*time.Second)) {
 					return
-				case <-timer.C:
 				}
+				nextTime = time.Now()
+			default:
+				nextTime = nextTime.Add(dur)
 			}
-			if err := track.WriteRTP(pkt); err != nil {
-				l.Errorf("[ivf-svc] WriteRTP: %v", err)
-				return
-			}
-			pc.onSent(time.Now(), len(pkt.Payload)+rtpHeaderBytes, rate)
-			pad.charge(time.Now(), len(pkt.Payload)+rtpHeaderBytes, pad.rate(target))
-			frameBytes -= len(pkt.Payload) + rtpHeaderBytes
+			continue
 		}
-
-		if targetBitrate != nil && cfg.Pad != nil {
-			target = targetBitrate()
-			padRate := pad.rate(target)
-			pad.charge(time.Now(), 0, padRate)
-			// Chromium pads to enable its top layer; once that layer is on, its encoder output
-			// exceeds the pad-up-to rate and padding stops, which a recording cannot reproduce.
-			// The padding due before the next picture leaves with this one, so each frame
-			// interval goes out as one burst as from an encoder that fills its target.
-			left := 0
-			if pad.upTo > 0 && baseLayers < cfg.NumSpatialLayers {
-				left = max(0, int(padRate*time.Until(nextTime.Add(dur)).Seconds()/8-pad.debt))
-			}
-			// Pad also reports the retransmissions since the last call, which Chromium's pacer
-			// charges as they leave; asking every picture keeps them from arriving as one charge.
-			if sent := cfg.Pad(left); sent > 0 {
-				pc.onSent(time.Now(), sent, pc.rate(target, 0, 0))
-				pad.charge(time.Now(), sent, padRate)
-			}
+		wake, ok := s.send(now)
+		if !ok {
+			return
 		}
-
-		if scaler != nil {
-			// The encoder's view of this picture: what libvpx would have dropped at Chromium's
-			// encoder target, else each layer frame's quantizer, all at one time.
-			now := time.Now()
-			if dropper.picture(float64(encoderTarget(target, sends.retransmissionShare(), t.Encoder))/over.factor(numActive), encodedBytes*8, dur) {
-				scaler.dropped()
-			} else {
-				for _, data := range sent {
-					if h, ok := vp9.ParseFrameHeader(data); ok {
-						scaler.report(now, h.BaseQIdx)
-					}
-				}
-			}
-			if next := cfg.Ladder.family(family, scaler.check(now)); next != family {
-				// Chromium's encoder restarts at the new size with a key picture.
-				family = next
-				dropper.reset()
-				ladder.SkipToKeyframe()
-			}
+		if wake.IsZero() {
+			continue
 		}
-
-		if ladder != nil {
-			adjusted := float64(encoderTarget(target, sends.retransmissionShare(), t.Encoder)) / over.factor(numActive)
-			over.add(time.Now(), numActive, tid, encodedBytes, adjusted, dur)
-			inflated.add(time.Now(), encodedBytes, float64(cfg.Ladder.rate(ladder.encoding, numActive))*dur.Seconds()/8)
-			if cfg.SendCounts != nil {
-				media, repair := cfg.SendCounts()
-				sends.add(time.Now(), media, repair)
-			}
+		wake = minTime(wake, nextTime)
+		if boundary := s.keyframes.boundary(now); !boundary.IsZero() {
+			wake = minTime(wake, boundary)
 		}
-		payloader.AdvancePicture(tid)
-
-		rtpTS += durToRTPTicks(dur)
-		frameIdx++
-		nextTime = nextTime.Add(dur)
-		if !sleepUntil(ctx, nextTime) {
+		if !sleepUntil(ctx, wake) {
 			return
 		}
 	}
+}
+
+type svcSender struct {
+	l             *log.Logger
+	track         *webrtc.TrackLocalStaticRTP
+	src           FrameSource
+	cfg           SVCConfig
+	t             *tuning.WebRTC
+	targetBitrate func() int
+	payloader     *vp9.SVCPayloader
+	keyframes     keyframeThrottle
+	pc            *pacer
+	pad           *padder
+	queue         mediaQueue
+	seqNo         uint16
+	rtpTS         uint32
+	frameIdx      int
+	numActive     int
+	ladder        *ladderSource
+	over          overshoot
+	inflated      inflation
+	sends         sendWindow
+	packetization rateWindow
+	scaler        *qualityScaler
+	dropper       frameDropper
+	family        int
+	collected     bool
+}
+
+func newSVCSender(l *log.Logger, track *webrtc.TrackLocalStaticRTP, src FrameSource, cfg SVCConfig, targetBitrate func() int) *svcSender {
+	t := cfg.tuning()
+	s := &svcSender{
+		l:             l,
+		track:         track,
+		src:           src,
+		cfg:           cfg,
+		t:             t,
+		targetBitrate: targetBitrate,
+		payloader: &vp9.SVCPayloader{
+			Config: vp9.SVCLayerConfig{
+				NumSpatialLayers:        cfg.NumSpatialLayers,
+				NumTemporalLayers:       cfg.NumTemporalLayers,
+				Widths:                  cfg.Widths,
+				Heights:                 cfg.Heights,
+				ConfiguredSpatialLayers: cfg.NumSpatialLayers,
+				Extensions:              cfg.Extensions,
+			},
+		},
+		keyframes: keyframeThrottle{requested: cfg.KeyframeRequested, minInterval: t.Keyframes.MinInterval},
+		pc:        newPacer(t.Pacing),
+		pad:       &padder{upTo: cfg.PaddingBitrateBps, maxDebt: t.Pacing.MaxDebt},
+		queue:     mediaQueue{transportOverhead: max(0, t.Encoder.PacketOverheadBytes-rtpHeaderBytes-rtpExtensionBytes)},
+		seqNo:     uint16(1 + rand.IntN(maxInitialSequenceNumber)),
+		rtpTS:     rand.Uint32(),
+		over:      newOvershoot(t.Encoder),
+		dropper:   frameDropper{p: t.Encoder.FrameDropper},
+	}
+	if cfg.Ladder != nil {
+		s.ladder = cfg.Ladder.newSource()
+		s.src = s.ladder
+		s.family = cfg.Ladder.encodings[len(cfg.Ladder.encodings)-1].base
+		// Chromium's quality scaler lowers the capture resolution when the encoder's quantizer
+		// runs high; a ladder encoded at more than one resolution lets the sender follow it.
+		if len(cfg.Ladder.families) > 1 && resolutionScalingEnabled(t.Encoder.DegradationPreference) {
+			s.scaler = newQualityScaler(time.Now(), t.Encoder.QualityScaler)
+		}
+	}
+	return s
+}
+
+func (s *svcSender) target() int {
+	if s.targetBitrate != nil {
+		return s.targetBitrate()
+	}
+	return s.cfg.TargetBitrateBps
+}
+
+func (s *svcSender) padRate(target int) float64 {
+	if s.targetBitrate == nil || s.cfg.Pad == nil || !s.t.Padding.Enabled {
+		return 0
+	}
+	return s.pad.rate(target)
+}
+
+func (s *svcSender) picture(now, at time.Time) (time.Duration, bool, bool) {
+	if s.keyframes.take() {
+		if skipper, ok := s.src.(interface{ SkipToKeyframe() bool }); ok {
+			skipper.SkipToKeyframe()
+		}
+	}
+	if !s.collected {
+		s.requestPadding(0)
+	}
+	s.collected = false
+	data, dur, err := s.src.NextFrame()
+	if err != nil {
+		s.l.Errorf("[ivf-svc] NextFrame: %v", err)
+		return 0, true, true
+	}
+	subFrames, err := vp9.ParseSuperframe(data)
+	if err != nil {
+		s.l.Errorf("[ivf-svc] ParseSuperframe: %v", err)
+		return 0, true, true
+	}
+
+	isKeyPicture := len(subFrames) > 0 && isRawKeyframe(subFrames[0].Data)
+	if isKeyPicture {
+		s.frameIdx = 0
+	}
+	tid := TemporalLayerID(s.frameIdx, s.cfg.NumTemporalLayers)
+
+	target := s.target()
+	if s.cfg.SendCounts != nil {
+		media, repair := s.cfg.SendCounts()
+		s.sends.add(now, media, repair)
+	}
+	encoder := encoderTarget(target, s.sends.retransmissionShare(), s.packetization.rate(now), s.t.Encoder)
+	wanted := s.cfg.NumSpatialLayers
+	if s.targetBitrate != nil {
+		wanted = selectSpatialLayers(encoder, s.cfg, s.numActive)
+		if s.ladder != nil {
+			wanted = selectFromStarts(encoder, s.cfg.Ladder.startsFor(s.family), s.cfg, s.numActive)
+		}
+	}
+	if s.numActive == 0 || wanted < s.numActive || isKeyPicture {
+		s.numActive = wanted
+	}
+	var adjusted []float64
+	if s.ladder != nil {
+		adjusted = s.adjust(now, encoder)
+		if isKeyPicture {
+			// Chromium's encoder holds its output to the target less overhead and retransmissions,
+			// divided by how far it overshot. The encoding that fits that budget stands in for it.
+			budget := sumFloats(adjusted) / s.inflated.factor()
+			if subFrames, err = vp9.ParseSuperframe(s.ladder.use(s.cfg.Ladder.encodingFor(s.numActive, int(budget), s.family))); err != nil {
+				s.l.Errorf("[ivf-svc] ParseSuperframe: %v", err)
+				return 0, false, false
+			}
+			if enc := s.cfg.Ladder.encodings[s.ladder.encoding]; len(enc.heights) > 0 {
+				s.payloader.Config.Widths, s.payloader.Config.Heights = enc.widths, enc.heights
+			}
+			adjusted = s.adjust(now, encoder)
+			s.l.Debugf("[ivf-svc] target %d encoder %d inflation %.2f budget %.0f: %d layers of %dp at %d bps",
+				target, encoder, s.inflated.factor(), budget, s.numActive, s.family*4, s.cfg.Ladder.rate(s.ladder.encoding, s.numActive))
+		}
+	}
+	s.payloader.Config.NumSpatialLayers = s.numActive
+	maxSID := uint8(s.numActive - 1)
+
+	var layers [][]byte
+	encodedBytes := 0
+	for _, sf := range subFrames {
+		sid := uint8(sf.Index)
+		if sid > maxSID {
+			continue
+		}
+
+		isLastSL := sid >= maxSID || sf.Index == len(subFrames)-1
+		encodedBytes += len(sf.Data)
+		layers = append(layers, sf.Data)
+
+		payloads := s.payloader.PayloadSVC(svcMTU, sf.Data, vp9.SVCFrameInfo{
+			SID:        sid,
+			TID:        tid,
+			IsKeyframe: isKeyPicture,
+		})
+
+		packetized := 0
+		for i, payload := range payloads {
+			s.queue.push(&rtp.Packet{
+				Header: rtp.Header{
+					Version:        2,
+					SequenceNumber: s.seqNo,
+					Timestamp:      s.rtpTS,
+					Marker:         i == len(payloads)-1 && isLastSL,
+				},
+				Payload: payload,
+			}, at)
+			packetized += len(payload)
+			s.seqNo++
+		}
+		if packetized >= len(sf.Data) {
+			s.packetization.add(now, packetized-len(sf.Data))
+		}
+	}
+
+	if s.ladder != nil {
+		for sid, data := range layers {
+			s.over.add(now, sid, tid, len(data), dur)
+		}
+		if s.t.Encoder.KeyPictureInflation {
+			s.inflated.add(now, encodedBytes, float64(s.cfg.Ladder.rate(s.ladder.encoding, s.numActive))*dur.Seconds()/8)
+		}
+	}
+	if s.scaler != nil {
+		// The encoder's view of this picture: what libvpx would have dropped at Chromium's
+		// encoder target, else each layer frame's quantizer, all at one time.
+		s.observe(now, adjusted, tid, layers, isKeyPicture, dur)
+	}
+	s.payloader.AdvancePicture(tid)
+
+	s.rtpTS += durToRTPTicks(dur)
+	s.frameIdx++
+	return dur, false, true
+}
+
+func (s *svcSender) shares() []temporalShares {
+	return s.cfg.Ladder.encodings[s.ladder.encoding].shares[max(1, min(3, s.cfg.NumTemporalLayers))-1]
+}
+
+func (s *svcSender) adjust(now time.Time, encoder int) []float64 {
+	enc := s.cfg.Ladder.encodings[s.ladder.encoding]
+	n := min(s.numActive, len(enc.rates))
+	shares := s.shares()
+	s.over.configure(shares[:min(n, len(shares))])
+	total := float64(sumRates(enc.rates[:n]))
+	allocation := make([]float64, n)
+	minimum := make([]float64, n)
+	for i := range allocation {
+		if total > 0 {
+			allocation[i] = float64(encoder) * float64(enc.rates[i]) / total
+		}
+		if len(enc.widths) > 0 && len(enc.heights) > 0 {
+			minimum[i] = float64(spatialLayerMinBitrate(i, int(enc.widths[0])<<i, int(enc.heights[0])<<i))
+		}
+	}
+	return s.over.adjust(now, allocation, minimum)
+}
+
+func (s *svcSender) observe(now time.Time, adjusted []float64, tid uint8, layers [][]byte, key bool, dur time.Duration) {
+	bits := make([]int, len(layers))
+	qindex := make([]int, len(layers))
+	parsed := make([]bool, len(layers))
+	for i, data := range layers {
+		bits[i] = len(data) * 8
+		if h, ok := vp9.ParseFrameHeader(data); ok {
+			qindex[i], parsed[i] = h.BaseQIdx, true
+		}
+	}
+	base := 0
+	if len(qindex) > 0 {
+		base = qindex[0]
+	}
+	if s.dropper.picture(adjusted, s.shares(), tid, bits, key, base, dur) {
+		for range droppedLayerFrames(len(layers), s.cfg.NumSpatialLayers) {
+			s.scaler.dropped()
+		}
+	} else {
+		for i := range layers {
+			if parsed[i] {
+				s.scaler.report(now, qindex[i])
+			}
+		}
+	}
+	if next := s.cfg.Ladder.family(s.family, s.scaler.check(now)); next != s.family {
+		// Chromium's encoder restarts at the new size with a key picture.
+		s.family = next
+		s.dropper.reset()
+		s.over.reset()
+		s.ladder.SkipToKeyframe()
+		if s.cfg.PaddingBitrateBps > 0 {
+			s.pad.upTo = padUpTo(s.t.Padding, s.cfg.Ladder.startsFor(next))
+		}
+	}
+}
+
+// Pad also reports the retransmissions since the last call, which Chromium's pacer
+// charges as they leave; asking every picture keeps them from arriving as one charge.
+func (s *svcSender) requestPadding(request int) {
+	s.collected = true
+	if s.cfg.Pad == nil {
+		return
+	}
+	target := s.target()
+	sent := s.cfg.Pad(request)
+	sentAt := time.Now()
+	mediaRate, padRate := s.pc.rate(target, s.queue.bytes, s.queue.averageAge(sentAt)), s.padRate(target)
+	if sent > 0 {
+		s.pc.onSent(sentAt, sent, mediaRate)
+		s.pad.charge(sentAt, sent, padRate)
+	} else if request > 0 {
+		s.pad.charge(sentAt, request, padRate)
+	}
+}
+
+func droppedLayerFrames(active, configured int) int {
+	return max(1, min(active, configured-1))
+}
+
+func (s *svcSender) send(now time.Time) (time.Time, bool) {
+	target := s.target()
+	padRate := s.padRate(target)
+	if pkt, ok := s.queue.peek(); ok {
+		rate := s.pc.rate(target, s.queue.bytes, s.queue.averageAge(now))
+		if at := s.pc.nextSendTime(now, rate); at.After(now) {
+			return at, true
+		}
+		s.queue.pop()
+		if err := s.track.WriteRTP(pkt); err != nil {
+			s.l.Errorf("[ivf-svc] WriteRTP: %v", err)
+			return time.Time{}, false
+		}
+		sentAt := time.Now()
+		size := len(pkt.Payload) + s.t.Encoder.PacketOverheadBytes
+		s.pc.onSent(sentAt, size, rate)
+		s.pad.charge(sentAt, size, padRate)
+		return time.Time{}, true
+	}
+	mediaRate := s.pc.rate(target, 0, 0)
+	s.pc.drain(now, mediaRate)
+	s.pad.charge(now, 0, padRate)
+	request := 0
+	if padRate > 0 && s.pc.debtBytes == 0 && s.pad.debt == 0 {
+		request = int(padRate * s.t.Pacing.PaddingDuration.Seconds() / 8)
+	}
+	if request > 0 || !s.collected {
+		s.requestPadding(request)
+		if request > 0 {
+			return time.Time{}, true
+		}
+	}
+	if wait := max(s.pc.drainTime(mediaRate), s.pad.drainTime(padRate)); padRate > 0 && wait > 0 {
+		return now.Add(wait), true
+	}
+	return now.Add(time.Hour), true
+}
+
+type keyframeThrottle struct {
+	requested   *atomic.Bool
+	minInterval time.Duration
+	last        time.Time
+	pending     bool
+}
+
+func (k *keyframeThrottle) poll(now time.Time) {
+	if k.requested != nil && k.requested.Swap(false) && now.Sub(k.last) >= k.minInterval {
+		k.last, k.pending = now, true
+	}
+}
+
+func (k *keyframeThrottle) boundary(now time.Time) time.Time {
+	if k.last.IsZero() {
+		return time.Time{}
+	}
+	if at := k.last.Add(k.minInterval - time.Nanosecond); at.After(now) {
+		return at
+	}
+	return time.Time{}
+}
+
+func (k *keyframeThrottle) take() bool {
+	pending := k.pending
+	k.pending = false
+	return pending
+}
+
+type mediaQueue struct {
+	items             []queuedPacket
+	head              int
+	bytes             int
+	base              time.Time
+	enqueued          float64
+	transportOverhead int
+}
+
+type queuedPacket struct {
+	packet *rtp.Packet
+	at     time.Time
+}
+
+func (q *mediaQueue) push(p *rtp.Packet, at time.Time) {
+	if q.head == len(q.items) {
+		q.items, q.head, q.bytes, q.base, q.enqueued = q.items[:0], 0, 0, at, 0
+	}
+	q.items = append(q.items, queuedPacket{p, at})
+	q.bytes += len(p.Payload) + q.transportOverhead
+	q.enqueued += at.Sub(q.base).Seconds()
+}
+
+func (q *mediaQueue) peek() (*rtp.Packet, bool) {
+	if q.head == len(q.items) {
+		return nil, false
+	}
+	return q.items[q.head].packet, true
+}
+
+func (q *mediaQueue) pop() {
+	item := q.items[q.head]
+	q.items[q.head] = queuedPacket{}
+	q.head++
+	q.bytes -= len(item.packet.Payload) + q.transportOverhead
+	q.enqueued -= item.at.Sub(q.base).Seconds()
+}
+
+func (q *mediaQueue) averageAge(now time.Time) time.Duration {
+	n := len(q.items) - q.head
+	if n == 0 {
+		return 0
+	}
+	return now.Sub(q.base) - time.Duration(q.enqueued/float64(n)*float64(time.Second))
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
+func sumFloats(values []float64) float64 {
+	total := 0.0
+	for _, v := range values {
+		total += v
+	}
+	return total
 }
 
 // padder holds Chromium's padding budget (pacing_controller.cc): padding up to
@@ -361,6 +583,13 @@ func (p *padder) charge(now time.Time, size int, rate float64) {
 	}
 	p.last = now
 	p.debt = min(p.debt+float64(size), p.maxDebt.Seconds()*rate/8)
+}
+
+func (p *padder) drainTime(rate float64) time.Duration {
+	if rate <= 0 || p.debt <= 0 {
+		return 0
+	}
+	return time.Duration(math.Ceil(p.debt * 8 / rate * float64(time.Second)))
 }
 
 // isRawKeyframe parses a VP9 frame header to determine if the frame is a keyframe.
@@ -444,8 +673,10 @@ func LayerStartBitrates(cfg SVCConfig) []int {
 // CalculateMaxPadBitrateBps): the pad-up-to factor times the lowest total rate
 // that enables every spatial layer.
 func PadUpToBitrate(cfg SVCConfig) int {
-	p := cfg.tuning().Padding
-	starts := LayerStartBitrates(cfg)
+	return padUpTo(cfg.tuning().Padding, LayerStartBitrates(cfg))
+}
+
+func padUpTo(p tuning.Padding, starts []int) int {
 	if !p.Enabled || len(starts) < 2 {
 		return 0
 	}
@@ -517,10 +748,10 @@ func newPacer(t tuning.Pacing) *pacer {
 	return &pacer{factor: t.Factor, burst: max(t.BurstInterval, 0), maxBurstBytes: t.MaxBurstBytes, maxDebt: t.MaxDebt, maxQueueTime: t.MaxQueueTime}
 }
 
-func (p *pacer) rate(targetBps int, frameBytes int, queuedFor time.Duration) int {
+func (p *pacer) rate(targetBps int, queueBytes int, averageWait time.Duration) int {
 	rate := int(p.factor * float64(targetBps))
-	remaining := max(time.Millisecond, p.maxQueueTime-max(0, queuedFor))
-	rate = max(rate, int(float64(frameBytes*8)/remaining.Seconds()))
+	remaining := max(time.Millisecond, p.maxQueueTime-max(0, averageWait))
+	rate = max(rate, int(float64(queueBytes*8)/remaining.Seconds()))
 	if rate <= 0 {
 		rate = 1
 	}
@@ -550,10 +781,29 @@ func (p *pacer) nextSendTime(now time.Time, rateBps int) time.Time {
 	if maxBurst := time.Duration(float64(p.maxBurstBytes) * 8 / float64(rateBps) * float64(time.Second)); maxBurst < burst {
 		burst = maxBurst
 	}
-	if drainTime <= burst {
+	if drainTime < burst {
 		return now
 	}
 	return now.Add(drainTime)
+}
+
+func (p *pacer) drainTime(rateBps int) time.Duration {
+	if rateBps <= 0 || p.debtBytes <= 0 {
+		return 0
+	}
+	return time.Duration(math.Ceil(p.debtBytes * 8 / float64(rateBps) * float64(time.Second)))
+}
+
+func resolutionScalingEnabled(preference string) bool {
+	return preference != tuning.MaintainResolution && preference != tuning.MaintainFramerateAndResolution
+}
+
+func spatialLayerMinBitrate(sid, width, height int) int {
+	const minimum = 30_000
+	if sid == 0 {
+		return minimum
+	}
+	return max(int((600*math.Sqrt(float64(width*height))-95_000)/1000)*1000, minimum)
 }
 
 func (p *pacer) onSent(now time.Time, sizeBytes int, rateBps int) {

@@ -1,17 +1,20 @@
 package gcc
 
 import (
+	"encoding/binary"
 	"errors"
 	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
+	"github.com/rtcbench/rtcbench/pkg/tuning"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 )
 
-func TestRepairWaitDoesNotBlockMediaOrClose(t *testing.T) {
+func TestQueuedRepairsGoAheadOfMediaAndCloseCancelsBoth(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e, _ := NewBandwidthEstimator(100_000, 1_000_000)
 		writes := make(chan uint32, 8)
@@ -41,9 +44,42 @@ func TestRepairWaitDoesNotBlockMediaOrClose(t *testing.T) {
 		if _, err := writer.Write(&rtp.Header{SSRC: 1, SequenceNumber: 3}, make([]byte, 100), nil); err != nil {
 			t.Fatal(err)
 		}
-		if time.Now() != before || len(writes) != 4 {
-			t.Fatal("repair timer blocked media")
+		if time.Now() == before || len(writes) != 7 {
+			t.Fatal("media went ahead of queued retransmissions")
 		}
+		for range 3 {
+			<-writes
+		}
+		for i := range 4 {
+			if ssrc := <-writes; (i < 3) != (ssrc == 2) {
+				t.Fatalf("write %d on SSRC %d: retransmissions must leave before the next media packet", i, ssrc)
+			}
+		}
+		for range 3 {
+			if err := <-results; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := writer.Write(&rtp.Header{SSRC: 1, SequenceNumber: 4}, make([]byte, 21000), nil); err != nil {
+			t.Fatal(err)
+		}
+		<-writes
+		for seq := range 3 {
+			go func() {
+				payload := make([]byte, 1000)
+				payload[1] = byte(3 + seq)
+				_, err := writer.Write(&rtp.Header{SSRC: 2}, payload, nil)
+				results <- err
+			}()
+		}
+		synctest.Wait()
+		media := make(chan error, 1)
+		go func() {
+			_, err := writer.Write(&rtp.Header{SSRC: 1, SequenceNumber: 5}, make([]byte, 100), nil)
+			media <- err
+		}()
+		synctest.Wait()
+		before = time.Now()
 		if err := e.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -51,13 +87,75 @@ func TestRepairWaitDoesNotBlockMediaOrClose(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
+		if <-media == nil {
+			t.Fatal("close allowed media waiting behind a retransmission")
+		}
 		for range 3 {
 			if <-results == nil {
 				t.Fatal("close allowed a pending repair")
 			}
 		}
-		if time.Now() != before || len(writes) != 4 {
-			t.Fatal("close did not cancel repair wait immediately")
+		if time.Now() != before || len(writes) != 0 {
+			t.Fatal("close did not cancel the waits immediately")
+		}
+	})
+}
+
+func TestRetransmissionRateLimiterCapsRepairsAtTheTarget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := tuning.Default()
+		w.Pacing.Factor = 100
+		e, _ := NewTunedBandwidthEstimator(&w, 100_000, 1_000_000)
+		defer e.Close()
+		var repairs []uint16
+		var sentAt []time.Duration
+		start := time.Now()
+		writer := e.AddStream(&interceptor.StreamInfo{SSRC: 1, SSRCRetransmission: 2}, interceptor.RTPWriterFunc(func(h *rtp.Header, p []byte, _ interceptor.Attributes) (int, error) {
+			if h.SSRC == 2 {
+				repairs = append(repairs, binary.BigEndian.Uint16(p))
+				sentAt = append(sentAt, time.Since(start))
+			}
+			return h.MarshalSize() + len(p), nil
+		}))
+		repair := func(original uint16) {
+			t.Helper()
+			payload := make([]byte, 2+1250-12)
+			binary.BigEndian.PutUint16(payload, original)
+			if _, err := writer.Write(&rtp.Header{Version: 2, SSRC: 2}, payload, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for original := range uint16(3) {
+			repair(original)
+		}
+		time.Sleep(time.Millisecond)
+		repair(3)
+		time.Sleep(599 * time.Millisecond)
+		for original := uint16(4); original < 10; original++ {
+			repair(original)
+			time.Sleep(time.Millisecond)
+		}
+		if want := []uint16{0, 1, 2, 4, 5}; !slices.Equal(repairs, want) {
+			t.Fatalf("retransmissions %v, want %v", repairs, want)
+		}
+		repairs, sentAt = nil, nil
+		time.Sleep(time.Second)
+		start = time.Now()
+		for original := uint16(100); original < 140; original++ {
+			repair(original)
+			time.Sleep(50 * time.Millisecond)
+		}
+		if len(repairs) < 15 || len(repairs) > 21 {
+			t.Fatalf("%d of 40 retransmissions over 2 s at a 100 kbps target", len(repairs))
+		}
+		for i := range sentAt {
+			count := 0
+			for j := i; j < len(sentAt) && sentAt[j]-sentAt[i] < 500*time.Millisecond; j++ {
+				count++
+			}
+			if count*1250*8*2 > 100_000+1250*8*2 {
+				t.Fatalf("%d retransmissions within 500 ms from %v", count, sentAt[i])
+			}
 		}
 	})
 }
@@ -179,7 +277,7 @@ func TestPacedRepairGetsTransportSequenceAtSendTime(t *testing.T) {
 			}
 		}
 		e.mu.Lock()
-		sent := e.history[2].sent
+		sent := e.epoch.Add(e.history.get(2).sent)
 		e.mu.Unlock()
 		if sent.Sub(start) < 200*time.Millisecond {
 			t.Fatal("transport history predates repair pacing")
@@ -222,7 +320,7 @@ func TestPendingRepairsCoalesceAndRetryWithFreshRTXSequence(t *testing.T) {
 		if len(repairs) != 0 {
 			t.Fatal("repair retried while the previous transmission was still in flight")
 		}
-		time.Sleep(e.rtt + 5*time.Millisecond)
+		time.Sleep(e.measuredRTT() + 5*time.Millisecond)
 		if _, err := writer.Write(header, []byte{0, 7, 1}, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -241,27 +339,37 @@ func TestReceiverReportRTTIncludesCompactTimestampWrap(t *testing.T) {
 	now := time.Date(1900, time.January, 1, 18, 12, 16, 0, time.UTC)
 	e.now = func() time.Time { return now }
 	e.AddStream(&interceptor.StreamInfo{SSRC: 1}, nil)
-	report := rtcp.ReceptionReport{SSRC: 1, LastSenderReport: 0xffff4000, Delay: 32768}
-	if err := e.WriteRTCP([]rtcp.Packet{&rtcp.ReceiverReport{Reports: []rtcp.ReceptionReport{report}}}, nil); err != nil {
-		t.Fatal(err)
-	}
-	if e.rtt != 250*time.Millisecond || !e.hasRTT {
-		t.Fatalf("wrapped compact NTP RTT=%v", e.rtt)
-	}
-	for _, invalid := range []rtcp.ReceptionReport{{SSRC: 1, Delay: 1}, {SSRC: 1, LastSenderReport: 1}, {SSRC: 1, LastSenderReport: 0xffff4000, Delay: 65536}, {SSRC: 2, LastSenderReport: 0xffff4000, Delay: 1}} {
-		if err := e.WriteRTCP([]rtcp.Packet{&rtcp.ReceiverReport{Reports: []rtcp.ReceptionReport{invalid}}}, nil); err != nil {
+	rr := func(r rtcp.ReceptionReport) {
+		t.Helper()
+		if err := e.WriteRTCP([]rtcp.Packet{&rtcp.ReceiverReport{Reports: []rtcp.ReceptionReport{r}}}, nil); err != nil {
 			t.Fatal(err)
 		}
+	}
+	rr(rtcp.ReceptionReport{SSRC: 1, LastSenderReport: 0xffff4000, Delay: 32768})
+	if e.rtt != 250*time.Millisecond || !e.hasRTT || e.aimd.rtt != 250*time.Millisecond {
+		t.Fatalf("wrapped compact NTP RTT=%v", e.rtt)
+	}
+	for _, ignored := range []rtcp.ReceptionReport{{SSRC: 1, Delay: 1}, {SSRC: 2, LastSenderReport: 0xffff4000, Delay: 1}} {
+		rr(ignored)
 		if e.rtt != 250*time.Millisecond {
-			t.Fatal("invalid receiver report replaced valid RTT")
+			t.Fatal("report without LSR or for another SSRC replaced the RTT")
 		}
 	}
-	e.history[0] = sentPacket{sent: now.Add(-time.Millisecond), size: 100}
-	feedback := &rtcp.TransportLayerCC{PacketStatusCount: 1, PacketChunks: []rtcp.PacketStatusChunk{&rtcp.RunLengthChunk{PacketStatusSymbol: 1, RunLength: 1}}, RecvDeltas: []*rtcp.RecvDelta{{Delta: 250}}}
-	if err := e.WriteRTCP([]rtcp.Packet{feedback}, nil); err != nil {
+	for _, negative := range []rtcp.ReceptionReport{{SSRC: 1, LastSenderReport: 1}, {SSRC: 1, LastSenderReport: 0xffff4000, Delay: 65536}} {
+		rr(negative)
+		if e.rtt != time.Millisecond {
+			t.Fatalf("negative interval: RTT=%v, want 1 ms", e.rtt)
+		}
+	}
+	rr(rtcp.ReceptionReport{SSRC: 1, LastSenderReport: 0xffff4000, Delay: 49152 - 99})
+	if e.rtt != 2*time.Millisecond {
+		t.Fatalf("RTT not rounded to whole milliseconds: %v", e.rtt)
+	}
+	e.remember(0, now.Add(-time.Millisecond), 100)
+	if err := e.WriteRTCP([]rtcp.Packet{received(0, 250)}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if e.rtt != 250*time.Millisecond {
+	if e.rtt != 2*time.Millisecond {
 		t.Fatal("TWCC feedback age replaced RTCP round-trip time")
 	}
 }

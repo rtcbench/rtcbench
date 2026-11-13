@@ -2,6 +2,7 @@ package vp9
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 )
 
@@ -13,6 +14,7 @@ func newTestPayloader() *SVCPayloader {
 			Widths:            []uint16{480, 960, 1920},
 			Heights:           []uint16{270, 540, 1080},
 		},
+		started: true,
 	}
 }
 
@@ -72,13 +74,13 @@ func TestSVCPayloader_NonKeyframe(t *testing.T) {
 	assertBit(t, "SID", desc.SID, 1)
 	assertBit(t, "TID", desc.TID, 2)
 	assertBit(t, "DBit", desc.DBit, 1) // SID>0 → inter-layer dependency
-	assertBit(t, "UBit", desc.UBit, 1) // TID>0 → switching up point
+	assertBit(t, "UBit", desc.UBit, 1)
 
 	payloads = p.PayloadSVC(1200, frameData, SVCFrameInfo{SID: 0, TID: 0})
 	if err := ParseVP9PayloadDescriptor(payloads[0], &desc); err != nil {
 		t.Fatal(err)
 	}
-	assertBit(t, "UBit", desc.UBit, 0)
+	assertBit(t, "UBit", desc.UBit, 1)
 }
 
 func TestSVCPayloader_Fragmentation(t *testing.T) {
@@ -246,5 +248,100 @@ func assertBit(t *testing.T, name string, got, want uint8) {
 	t.Helper()
 	if got != want {
 		t.Fatalf("%s: got %d, want %d", name, got, want)
+	}
+}
+
+func TestSVCPayloader_UpSwitchAndNonReferenceBits(t *testing.T) {
+	for _, tc := range []struct {
+		configured, active int
+		widths             []uint16
+		z                  [3]uint8
+	}{
+		{3, 3, []uint16{480, 960, 1920}, [3]uint8{0, 0, 1}},
+		{3, 2, []uint16{480, 960, 1920}, [3]uint8{0, 0, 1}},
+		{0, 2, []uint16{480, 960, 1920}, [3]uint8{0, 0, 1}},
+		{3, 1, []uint16{480}, [3]uint8{0, 0, 1}},
+		{2, 2, []uint16{960, 1920}, [3]uint8{0, 1, 0}},
+	} {
+		p := newTestPayloader()
+		p.Config.ConfiguredSpatialLayers, p.Config.NumSpatialLayers, p.Config.Widths = tc.configured, tc.active, tc.widths
+		for picture, tid := range []uint8{0, 2, 1, 2, 0} {
+			for sid := range uint8(tc.active) {
+				var d PayloadDescriptor
+				if err := ParseVP9PayloadDescriptor(p.PayloadSVC(1200, []byte{1, 2, 3}, SVCFrameInfo{SID: sid, TID: tid, IsKeyframe: picture == 0})[0], &d); err != nil {
+					t.Fatal(err)
+				}
+				if d.UBit != 1 || d.Z != tc.z[sid] {
+					t.Fatalf("%+v picture %d S%d T%d: U=%d Z=%d", tc, picture, sid, tid, d.UBit, d.Z)
+				}
+			}
+			p.AdvancePicture(tid)
+		}
+	}
+}
+
+func TestSVCPayloader_RandomPictureIDStart(t *testing.T) {
+	starts := map[uint16]bool{}
+	for range 16 {
+		p := &SVCPayloader{Config: SVCLayerConfig{NumSpatialLayers: 1, NumTemporalLayers: 1}}
+		var first, second PayloadDescriptor
+		ParseVP9PayloadDescriptor(p.PayloadSVC(1200, []byte{1}, SVCFrameInfo{IsKeyframe: true})[0], &first)
+		p.AdvancePicture(0)
+		ParseVP9PayloadDescriptor(p.PayloadSVC(1200, []byte{1}, SVCFrameInfo{})[0], &second)
+		if first.M != 1 || first.PictureID >= 0x8000 || second.PictureID != (first.PictureID+1)&0x7FFF {
+			t.Fatalf("picture IDs %d then %d", first.PictureID, second.PictureID)
+		}
+		starts[first.PictureID] = true
+	}
+	if len(starts) < 2 {
+		t.Fatalf("16 payloaders started at %v", starts)
+	}
+}
+
+func TestSVCPayloader_PictureIDWraps(t *testing.T) {
+	p := newTestPayloader()
+	p.pictureID = 0x7FFF
+	p.AdvancePicture(0)
+	var d PayloadDescriptor
+	ParseVP9PayloadDescriptor(p.PayloadSVC(1200, []byte{1}, SVCFrameInfo{TID: 2})[0], &d)
+	if d.PictureID != 0 {
+		t.Fatalf("picture ID after 0x7FFF: %d", d.PictureID)
+	}
+}
+
+func TestSVCPayloader_PacketSizeLimit(t *testing.T) {
+	for _, tc := range []struct {
+		transportCC, frame int
+		key                bool
+		want               []int
+	}{
+		{2, 1173, false, []int{1173}},
+		{2, 1174, false, []int{587, 587}},
+		{0, 1181, false, []int{1181}},
+		{0, 1182, false, []int{591, 591}},
+		{2, 1161, true, []int{1161}},
+		{2, 1162, true, []int{574, 588}},
+	} {
+		p := newTestPayloader()
+		p.Config.Extensions.TransportSequenceNumber = tc.transportCC
+		var got []int
+		info := SVCFrameInfo{SID: 1, TID: 0}
+		if tc.key {
+			info = SVCFrameInfo{SID: 0, TID: 0, IsKeyframe: true}
+		}
+		payloads := p.PayloadSVC(1200, bytes.Repeat([]byte{1}, tc.frame), info)
+		for _, payload := range payloads {
+			var d PayloadDescriptor
+			if err := ParseVP9PayloadDescriptor(payload, &d); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, len(payload)-d.ByteLength)
+			if size := len(payload) + 12 + map[bool]int{false: 0, true: 8}[tc.transportCC > 0]; size > 1198 {
+				t.Fatalf("%+v: %d-byte packet", tc, size)
+			}
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Fatalf("%+v: %v", tc, got)
+		}
 	}
 }

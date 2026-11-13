@@ -2,6 +2,7 @@ package gcc
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/sdp/v3"
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 )
 
 func TestFailedWritesDoNotSpendBandwidth(t *testing.T) {
@@ -27,8 +29,8 @@ func TestFailedWritesDoNotSpendBandwidth(t *testing.T) {
 		for _, ssrc := range []uint32{1, 2} {
 			_, _ = writer.Write(&rtp.Header{Version: 2, SSRC: ssrc}, make([]byte, 100), nil)
 		}
-		if media, repair := e.SendCounts(); media != 0 || repair != 0 || e.repaired != 0 || len(e.history) != 0 || len(e.sent) != 0 {
-			t.Fatalf("write error %v charged media=%d repair=%d history=%d sent=%d", writeErr, media, repair, len(e.history), len(e.sent))
+		if media, repair := e.SendCounts(); media != 0 || repair != 0 || e.repaired != 0 || e.history.pending() != 0 || len(e.sent.points) != 0 {
+			t.Fatalf("write error %v charged media=%d repair=%d history=%d sent=%d", writeErr, media, repair, e.history.pending(), len(e.sent.points))
 		}
 		accept = true
 		if _, err := writer.Write(&rtp.Header{Version: 2, SSRC: 1}, make([]byte, 100), nil); err != nil {
@@ -41,58 +43,71 @@ func TestFailedWritesDoNotSpendBandwidth(t *testing.T) {
 	}
 }
 
-func TestFeedbackRTTFollowsChangedPath(t *testing.T) {
+func TestTransportFeedbackKeepsInitialRTTUntilReceiverReport(t *testing.T) {
 	e, _ := NewBandwidthEstimator(1_000_000, 5_000_000)
 	defer e.Close()
-	now := e.epoch
-	feedback := &rtcp.TransportLayerCC{PacketStatusCount: 2,
-		PacketChunks: []rtcp.PacketStatusChunk{&rtcp.RunLengthChunk{PacketStatusSymbol: 1, RunLength: 2}},
-		RecvDeltas:   []*rtcp.RecvDelta{{Delta: 250}, {Delta: 250}}}
-	sample := func(age time.Duration) {
-		e.history[0] = sentPacket{sent: now.Add(-age - 100*time.Millisecond)}
-		e.history[1] = sentPacket{sent: now.Add(-age)}
-		if err := e.feedback(now, feedback); err != nil {
-			t.Fatal(err)
-		}
+	now := e.epoch.Add(time.Second)
+	e.now = func() time.Time { return now }
+	for seq := range int64(20) {
+		e.remember(seq, now.Add(-10*time.Millisecond), 100)
 	}
-	for range 20 {
-		sample(10 * time.Millisecond)
+	feedback := received(0, make([]int64, 20)...)
+	if err := e.WriteRTCP([]rtcp.Packet{feedback}, nil); err != nil {
+		t.Fatal(err)
 	}
-	if e.rtt > 12*time.Millisecond {
-		t.Fatalf("RTT did not fall: %s", e.rtt)
-	}
-	for range 20 {
-		sample(200 * time.Millisecond)
-	}
-	if e.rtt < 190*time.Millisecond || e.rtt > 200*time.Millisecond {
-		t.Fatalf("RTT did not rise toward the per-report minimum: %s", e.rtt)
-	}
-	e.hasRTT, e.rtt = true, 50*time.Millisecond
-	sample(time.Second)
-	if e.rtt != 50*time.Millisecond {
-		t.Fatal("TWCC replaced the RTCP RTT")
+	if e.aimd.rtt != 200*time.Millisecond || e.hasRTT || e.measuredRTT() != 0 {
+		t.Fatalf("transport feedback moved the RTT: aimd=%v measured=%v", e.aimd.rtt, e.measuredRTT())
 	}
 }
 
 func TestSustainedNormalDeliveryReleasesStaleCapacity(t *testing.T) {
-	for _, usage := range []string{"normal", "overuse", "underuse"} {
-		t.Run(usage, func(t *testing.T) {
-			e, _ := NewBandwidthEstimator(2_000_000, 5_000_000)
+	for _, tc := range []struct {
+		usage    string
+		stale    time.Duration
+		released bool
+	}{
+		{"normal", 5 * time.Second, true},
+		{"overuse", 5 * time.Second, false},
+		{"underuse", 5 * time.Second, false},
+		{"normal", 0, false},
+	} {
+		t.Run(fmt.Sprintf("%s_%v", tc.usage, tc.stale), func(t *testing.T) {
+			w := tuning.Default()
+			w.BandwidthEstimation.AIMD.StaleCapacityAfter = tc.stale
+			e, _ := NewTunedBandwidthEstimator(&w, 2_000_000, 5_000_000)
 			defer e.Close()
-			e.capacity = 2_000_000
+			e.aimd.capacity = linkCapacity{estimate: 2_000, deviation: .4, valid: true}
 			for second := 1; second <= 15; second++ {
 				now := e.epoch.Add(time.Duration(second) * time.Second)
-				e.usage, e.throughput = usage, e.target
-				e.sent = []ratePoint{{int64(second)*1e6 - 500_000, 0}, {int64(second) * 1e6, int(e.target / 16)}}
-				e.update(now)
+				e.usage, e.acked, e.hasAcked = tc.usage, 2_000_000, true
+				e.sent.add(now.Add(-400*time.Millisecond).Sub(e.epoch).Microseconds(), 0, time.Second.Microseconds())
+				e.sent.add(now.Sub(e.epoch).Microseconds(), int(e.target/20), time.Second.Microseconds())
+				e.updateDelayBased(now)
 			}
-			if usage == "normal" {
-				if e.capacity != 0 || e.target < 3_500_000 {
-					t.Fatalf("capacity=%v target=%v", e.capacity, e.target)
-				}
-			} else if e.capacity == 0 {
-				t.Fatal("released capacity without sustained normal delivery")
+			if e.aimd.capacity.valid == tc.released {
+				t.Fatalf("capacity=%+v rate=%v", e.aimd.capacity, e.aimd.rate)
+			}
+			if tc.released != (e.aimd.rate >= 3_000_000) && tc.usage == "normal" {
+				t.Fatalf("released=%v but rate=%v", tc.released, e.aimd.rate)
 			}
 		})
+	}
+}
+
+func TestApplicationLimitedHoldAndZeroDisablesIt(t *testing.T) {
+	for _, ratio := range []float64{.7, 0} {
+		w := tuning.Default()
+		w.BandwidthEstimation.AIMD.ApplicationLimitedRatio = ratio
+		e, _ := NewTunedBandwidthEstimator(&w, 2_000_000, 5_000_000)
+		now := e.epoch.Add(time.Second)
+		e.usage, e.acked, e.hasAcked = "normal", 2_000_000, true
+		e.aimd.state, e.aimd.lastChange = "increase", now.Add(-time.Second)
+		e.sent.add(now.Add(-400*time.Millisecond).Sub(e.epoch).Microseconds(), 0, time.Second.Microseconds())
+		e.sent.add(now.Sub(e.epoch).Microseconds(), 25_000, time.Second.Microseconds())
+		e.updateDelayBased(now)
+		if held := e.aimd.rate == 2_000_000; held != (ratio > 0) {
+			t.Fatalf("ratio %v: sending 500 kbps of a 2 Mbps target gave %v", ratio, e.aimd.rate)
+		}
+		e.Close()
 	}
 }

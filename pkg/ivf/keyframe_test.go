@@ -113,6 +113,7 @@ func TestSendLoopsThrottleKeyframeRequests(t *testing.T) {
 					t.Fatalf("first request was not served immediately: %v", src.seeks)
 				}
 
+				time.Sleep(500 * time.Microsecond)
 				for _, delay := range []time.Duration{50, 50, 50, 50, 50, 49} {
 					requested.Store(true)
 					time.Sleep(delay * time.Millisecond)
@@ -125,8 +126,15 @@ func TestSendLoopsThrottleKeyframeRequests(t *testing.T) {
 				requested.Store(true)
 				time.Sleep(time.Millisecond)
 				synctest.Wait()
-				if len(src.seeks) != 2 || src.seeks[1].Sub(src.seeks[0]) != 300*time.Millisecond {
-					t.Fatalf("request at 300ms was not served: %v", src.seeks)
+				if len(src.seeks) != 1 || requested.Load() {
+					t.Fatalf("request 299.5 ms after the served one was not dropped: %v", src.seeks)
+				}
+
+				requested.Store(true)
+				time.Sleep(time.Millisecond)
+				synctest.Wait()
+				if len(src.seeks) != 2 || src.seeks[1].Sub(src.seeks[0]) != 301*time.Millisecond {
+					t.Fatalf("request at 300.5 ms was not served at the next picture: %v", src.seeks)
 				}
 
 				requested.Store(true)

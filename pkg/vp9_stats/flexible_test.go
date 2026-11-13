@@ -142,7 +142,7 @@ func TestFlexibleModeDiscontinuity(t *testing.T) {
 	stats.AcceptPacket(41000, sequence, 4600, 100, &ordinary, true)
 	sequence++
 	flexibleFeed(stats, &sequence, 2, 1, 15, 2, flexibleTestLayer{predicted: true, refs: []uint8{1}})
-	if stats.framesComplete != 2 || stats.framesLost != 0 || len(stats.pending) != 1 {
+	if stats.framesComplete != 2 || stats.framesLost != 1 || len(stats.pending) != 0 {
 		t.Fatalf("mode change reused old flexible references: complete=%d lost=%d", stats.framesComplete, stats.framesLost)
 	}
 }

@@ -39,16 +39,23 @@ spec:
   webrtc:
     bandwidthEstimation:
       startBitrateKbps: 0
-      minBitrateKbps: 100
-      maxBitrateKbps: 0
+      minBitrateKbps: 0
+      maxBitrateKbps: 1000000
       initialRTT: 200ms
-      feedbackHistory: 10s
-      throughputWindow: 500ms
+      feedbackHistory: 1m0s
+      throughput:
+        windowPackets: 20
+        maxWindowPackets: 500
+        minWindowDuration: 1s
+        maxWindowDuration: 5s
+        requiredPackets: 10
       interArrival:
         sendTimeGroupLength: 5ms
         burstDeltaThreshold: 5ms
         maxBurstDuration: 100ms
         arrivalTimeOffsetThreshold: 3s
+        reorderedResetThreshold: 3
+        streamTimeout: 2s
       trendline:
         windowSize: 20
         smoothingCoefficient: 0.9
@@ -72,30 +79,38 @@ spec:
         throughputLimitFactor: 1.5
         throughputLimitOffsetKbps: 10.0
         beta: 0.85
-        minDecreaseInterval: 200ms
+        decreaseOffsetKbps: 5.0
+        minReductionInterval: 10ms
+        maxReductionInterval: 200ms
         capacityDeviations: 3.0
         capacityMinDeviation: 0.4
+        capacityMaxDeviation: 2.5
+        capacitySampleWeight: 0.05
         staleCapacityAfter: 5s
         applicationLimitedRatio: 0.7
+        applicationLimitedWindow: 500ms
       loss:
-        window: 500ms
+        minPackets: 20
+        increaseThresholdPercent: 2.0
         decreaseThresholdPercent: 10.0
         decreaseFactor: 0.5
+        decreaseInterval: 300ms
     pacing:
       factor: 1.1
       burstInterval: 40ms
       maxBurstBytes: 63000
       maxDebt: 500ms
       maxQueueTime: 2s
+      paddingDuration: 5ms
     retransmission:
-      maxNacksPerPacket: 10
+      maxNacksPerPacket: 100
       resendRTTMargin: 5ms
     padding:
       enabled: true
       padUpToFactor: 1.2
       minPayloadPaddingBytes: 50
       maxPaddingSizeFactor: 3.0
-      paddingPacketBytes: 224
+      paddingPacketBytes: 255
     keyframes:
       minInterval: 300ms
     layers:
@@ -108,6 +123,8 @@ spec:
       overshootWindow: 3s
       layoutChangeFrames: 30
       layoutChangeFactor: 1.2
+      keyPictureInflation: false
+      degradationPreference: maintain-framerate
       frameDropper:
         initialBuffer: 500ms
         optimalBuffer: 600ms
@@ -128,6 +145,6 @@ spec:
         stallWait: 3s
         retryInterval: 200ms
         inactivityTimeout: 5s
-      reorderHold: 200ms
-      maxPendingPictures: 32
+      reorderHold: 0s
+      maxPendingPictures: 256
       timerInterval: 200ms

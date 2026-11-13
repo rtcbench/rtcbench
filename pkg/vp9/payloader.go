@@ -1,11 +1,20 @@
 package vp9
 
+import "math/rand/v2"
+
 // SVCLayerConfig describes the SVC layer structure for the payloader.
 type SVCLayerConfig struct {
-	NumSpatialLayers  int
-	NumTemporalLayers int
-	Widths            []uint16 // resolution per spatial layer (len == NumSpatialLayers)
-	Heights           []uint16 // resolution per spatial layer (len == NumSpatialLayers)
+	NumSpatialLayers        int
+	NumTemporalLayers       int
+	Widths                  []uint16 // resolution per spatial layer (len == NumSpatialLayers)
+	Heights                 []uint16 // resolution per spatial layer (len == NumSpatialLayers)
+	ConfiguredSpatialLayers int
+	Extensions              HeaderExtensions
+}
+
+type HeaderExtensions struct {
+	TransportSequenceNumber int
+	DependencyDescriptor    *DescriptorLink
 }
 
 // SVCFrameInfo describes a single VP9 frame (or sub-frame) with SVC metadata.
@@ -20,8 +29,14 @@ type SVCFrameInfo struct {
 type SVCPayloader struct {
 	Config          SVCLayerConfig
 	pictureID       uint16
+	started         bool
 	ssSpatialLayers int
 }
+
+const (
+	rtpHeaderBytes    = 12
+	rtxPacketOverhead = 2
+)
 
 // PayloadSVC fragments a VP9 frame into RTP payload chunks with SVC layer
 // indices in every packet's VP9 payload descriptor.
@@ -39,6 +54,7 @@ func (p *SVCPayloader) PayloadSVC(mtu uint16, data []byte, info SVCFrameInfo) []
 	if len(data) == 0 {
 		return nil
 	}
+	p.start()
 
 	// Include Scalability Structure on keyframes and base-layer count changes.
 	includeSSOnFirst := info.SID == 0 && (info.IsKeyframe || info.TID == 0 && p.ssSpatialLayers != p.Config.NumSpatialLayers)
@@ -53,34 +69,43 @@ func (p *SVCPayloader) PayloadSVC(mtu uint16, data []byte, info SVCFrameInfo) []
 	if !info.IsKeyframe {
 		baseHeaderSize++
 	}
-	firstHeaderSize := baseHeaderSize
+	ssSize := 0
 	if includeSSOnFirst {
-		firstHeaderSize += len(ssData)
+		ssSize = len(ssData)
 	}
 
-	payloadRemaining := len(data)
-	payloadIndex := 0
-	var payloads [][]byte
+	limits := p.packetLimits(int(mtu), info)
+	limits.MaxPayloadLen -= baseHeaderSize
+	limits.FirstPacketReductionLen += ssSize
+	limits.SinglePacketReductionLen += ssSize
+	sizes := SplitAboutEqually(len(data), limits)
 
-	for payloadRemaining > 0 {
-		isFirst := payloadIndex == 0
+	var uBit, dBit, zBit uint8
+	if temporalUpSwitch(int(info.SID), int(info.TID), p.Config.NumTemporalLayers) {
+		uBit = 1
+	}
+	if info.SID > 0 {
+		dBit = 1 // inter-layer dependency
+	}
+	if int(info.SID)+1 == p.configuredSpatialLayers() {
+		zBit = 1
+	}
+
+	payloadIndex := 0
+	payloads := make([][]byte, 0, len(sizes))
+	for i, fragSize := range sizes {
+		isFirst := i == 0
+		isLast := i == len(sizes)-1
 
 		headerSize := baseHeaderSize
-		if isFirst && includeSSOnFirst {
-			headerSize = firstHeaderSize
+		if isFirst {
+			headerSize += ssSize
 		}
-
-		maxFragment := int(mtu) - headerSize
-		if maxFragment <= 0 {
-			break
-		}
-		fragSize := min(payloadRemaining, maxFragment)
-		isLast := fragSize == payloadRemaining
 
 		out := make([]byte, headerSize+fragSize)
 
-		// Byte 0: I=1, L=1 (always); P, B, E, V conditional
-		out[0] = 0x80 | 0x20 | 0x10 // I=1, L=1, F=1
+		// Byte 0: I=1, L=1 (always); P, B, E, V, Z conditional
+		out[0] = 0x80 | 0x20 | 0x10 | zBit // I=1, L=1, F=1
 		if !info.IsKeyframe {
 			out[0] |= 0x40 // P=1 (inter-picture predicted)
 		}
@@ -99,13 +124,6 @@ func (p *SVCPayloader) PayloadSVC(mtu uint16, data []byte, info SVCFrameInfo) []
 		out[2] = byte(p.pictureID)
 
 		// Byte 3: [TID(3) | U(1) | SID(3) | D(1)]
-		var uBit, dBit uint8
-		if info.TID > 0 {
-			uBit = 1 // switching up point for enhancement temporal layers
-		}
-		if info.SID > 0 {
-			dBit = 1 // inter-layer dependency
-		}
 		out[3] = (info.TID << 5) | (uBit << 4) | (info.SID << 1) | dBit
 
 		off := 4
@@ -124,15 +142,60 @@ func (p *SVCPayloader) PayloadSVC(mtu uint16, data []byte, info SVCFrameInfo) []
 		copy(out[off:], data[payloadIndex:payloadIndex+fragSize])
 
 		payloads = append(payloads, out)
-		payloadRemaining -= fragSize
 		payloadIndex += fragSize
 	}
 
 	return payloads
 }
 
+func (p *SVCPayloader) packetLimits(maxPacketSize int, info SVCFrameInfo) PayloadSizeLimits {
+	n := max(p.Config.NumSpatialLayers, 1)
+	widths, heights := p.Config.Widths[:min(n, len(p.Config.Widths))], p.Config.Heights[:min(n, len(p.Config.Heights))]
+	descriptor, _ := p.Config.Extensions.DependencyDescriptor.sizes(int(info.SID), int(info.TID), info.IsKeyframe && info.SID == 0, n, widths, heights)
+	transportSequenceNumber := p.Config.Extensions.TransportSequenceNumber
+	middle := headerBytes(transportSequenceNumber, descriptor.other, descriptor.longID)
+	first := headerBytes(transportSequenceNumber, descriptor.first, descriptor.longID)
+	return PayloadSizeLimits{
+		MaxPayloadLen:            maxPacketSize - rtxPacketOverhead - middle,
+		FirstPacketReductionLen:  first - middle,
+		SinglePacketReductionLen: first - middle,
+	}
+}
+
+func headerBytes(transportSequenceNumber, descriptor int, descriptorLongID bool) int {
+	element := 1
+	if descriptor > oneByteMaxValue || descriptor > 0 && descriptorLongID {
+		element = 2
+	}
+	block := 0
+	for _, size := range [...]int{transportSequenceNumber, descriptor} {
+		if size > 0 {
+			block += element + size
+		}
+	}
+	if block == 0 {
+		return rtpHeaderBytes
+	}
+	return rtpHeaderBytes + (4+block+3)/4*4
+}
+
+func (p *SVCPayloader) configuredSpatialLayers() int {
+	if p.Config.ConfiguredSpatialLayers > 0 {
+		return p.Config.ConfiguredSpatialLayers
+	}
+	return len(p.Config.Widths)
+}
+
+func (p *SVCPayloader) start() {
+	if !p.started {
+		p.started = true
+		p.pictureID = uint16(rand.N(0x8000))
+	}
+}
+
 // Call once per access unit (after all spatial layers are payloaded).
 func (p *SVCPayloader) AdvancePicture(tid uint8) {
+	p.start()
 	p.pictureID++
 	if p.pictureID >= 0x8000 {
 		p.pictureID = 0

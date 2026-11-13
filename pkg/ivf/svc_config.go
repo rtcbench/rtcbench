@@ -1,5 +1,7 @@
 package ivf
 
+import "github.com/rtcbench/rtcbench/pkg/vp9"
+
 // SVCResult holds the resolved SVC mode and config for a sender.
 type SVCResult struct {
 	Enabled bool
@@ -60,6 +62,7 @@ func buildSVCConfig(numSL, numTL, targetBitrateBps int, probe *SVCProbe) SVCConf
 		Widths:            make([]uint16, numSL),
 		Heights:           make([]uint16, numSL),
 		TargetBitrateBps:  targetBitrateBps,
+		Extensions:        vp9.HeaderExtensions{TransportSequenceNumber: 2},
 	}
 	resolutions := [][2]uint16{{640, 360}, {1280, 720}, {1920, 1080}}
 	for i := range numSL {

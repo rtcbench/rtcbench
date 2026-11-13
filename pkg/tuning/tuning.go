@@ -19,11 +19,19 @@ type BandwidthEstimation struct {
 	MaxBitrateKbps   int           `yaml:"maxBitrateKbps"`
 	InitialRTT       time.Duration `yaml:"initialRTT"`
 	FeedbackHistory  time.Duration `yaml:"feedbackHistory"`
-	ThroughputWindow time.Duration `yaml:"throughputWindow"`
+	Throughput       Throughput    `yaml:"throughput"`
 	InterArrival     InterArrival  `yaml:"interArrival"`
 	Trendline        Trendline     `yaml:"trendline"`
 	AIMD             AIMD          `yaml:"aimd"`
 	Loss             Loss          `yaml:"loss"`
+}
+
+type Throughput struct {
+	WindowPackets     int           `yaml:"windowPackets"`
+	MaxWindowPackets  int           `yaml:"maxWindowPackets"`
+	MinWindowDuration time.Duration `yaml:"minWindowDuration"`
+	MaxWindowDuration time.Duration `yaml:"maxWindowDuration"`
+	RequiredPackets   int           `yaml:"requiredPackets"`
 }
 
 type InterArrival struct {
@@ -31,6 +39,8 @@ type InterArrival struct {
 	BurstDeltaThreshold        time.Duration `yaml:"burstDeltaThreshold"`
 	MaxBurstDuration           time.Duration `yaml:"maxBurstDuration"`
 	ArrivalTimeOffsetThreshold time.Duration `yaml:"arrivalTimeOffsetThreshold"`
+	ReorderedResetThreshold    int           `yaml:"reorderedResetThreshold"`
+	StreamTimeout              time.Duration `yaml:"streamTimeout"`
 }
 
 type Trendline struct {
@@ -58,25 +68,33 @@ type AIMD struct {
 	ThroughputLimitFactor       float64       `yaml:"throughputLimitFactor"`
 	ThroughputLimitOffsetKbps   float64       `yaml:"throughputLimitOffsetKbps"`
 	Beta                        float64       `yaml:"beta"`
-	MinDecreaseInterval         time.Duration `yaml:"minDecreaseInterval"`
+	DecreaseOffsetKbps          float64       `yaml:"decreaseOffsetKbps"`
+	MinReductionInterval        time.Duration `yaml:"minReductionInterval"`
+	MaxReductionInterval        time.Duration `yaml:"maxReductionInterval"`
 	CapacityDeviations          float64       `yaml:"capacityDeviations"`
 	CapacityMinDeviation        float64       `yaml:"capacityMinDeviation"`
+	CapacityMaxDeviation        float64       `yaml:"capacityMaxDeviation"`
+	CapacitySampleWeight        float64       `yaml:"capacitySampleWeight"`
 	StaleCapacityAfter          time.Duration `yaml:"staleCapacityAfter"`
 	ApplicationLimitedRatio     float64       `yaml:"applicationLimitedRatio"`
+	ApplicationLimitedWindow    time.Duration `yaml:"applicationLimitedWindow"`
 }
 
 type Loss struct {
-	Window                   time.Duration `yaml:"window"`
+	MinPackets               int           `yaml:"minPackets"`
+	IncreaseThresholdPercent float64       `yaml:"increaseThresholdPercent"`
 	DecreaseThresholdPercent float64       `yaml:"decreaseThresholdPercent"`
 	DecreaseFactor           float64       `yaml:"decreaseFactor"`
+	DecreaseInterval         time.Duration `yaml:"decreaseInterval"`
 }
 
 type Pacing struct {
-	Factor        float64       `yaml:"factor"`
-	BurstInterval time.Duration `yaml:"burstInterval"`
-	MaxBurstBytes int           `yaml:"maxBurstBytes"`
-	MaxDebt       time.Duration `yaml:"maxDebt"`
-	MaxQueueTime  time.Duration `yaml:"maxQueueTime"`
+	Factor          float64       `yaml:"factor"`
+	BurstInterval   time.Duration `yaml:"burstInterval"`
+	MaxBurstBytes   int           `yaml:"maxBurstBytes"`
+	MaxDebt         time.Duration `yaml:"maxDebt"`
+	MaxQueueTime    time.Duration `yaml:"maxQueueTime"`
+	PaddingDuration time.Duration `yaml:"paddingDuration"`
 }
 
 type Retransmission struct {
@@ -108,9 +126,18 @@ type Encoder struct {
 	OvershootWindow        time.Duration `yaml:"overshootWindow"`
 	LayoutChangeFrames     int           `yaml:"layoutChangeFrames"`
 	LayoutChangeFactor     float64       `yaml:"layoutChangeFactor"`
+	KeyPictureInflation    bool          `yaml:"keyPictureInflation"`
+	DegradationPreference  string        `yaml:"degradationPreference"`
 	FrameDropper           FrameDropper  `yaml:"frameDropper"`
 	QualityScaler          QualityScaler `yaml:"qualityScaler"`
 }
+
+const (
+	MaintainFramerate              = "maintain-framerate"
+	MaintainResolution             = "maintain-resolution"
+	Balanced                       = "balanced"
+	MaintainFramerateAndResolution = "maintain-framerate-and-resolution"
+)
 
 type FrameDropper struct {
 	InitialBuffer        time.Duration `yaml:"initialBuffer"`
@@ -147,15 +174,23 @@ type KeyframeRequest struct {
 func Default() WebRTC {
 	return WebRTC{
 		BandwidthEstimation: BandwidthEstimation{
-			MinBitrateKbps:   100,
-			InitialRTT:       200 * time.Millisecond,
-			FeedbackHistory:  10 * time.Second,
-			ThroughputWindow: 500 * time.Millisecond,
+			MaxBitrateKbps:  1_000_000,
+			InitialRTT:      200 * time.Millisecond,
+			FeedbackHistory: 60 * time.Second,
+			Throughput: Throughput{
+				WindowPackets:     20,
+				MaxWindowPackets:  500,
+				MinWindowDuration: time.Second,
+				MaxWindowDuration: 5 * time.Second,
+				RequiredPackets:   10,
+			},
 			InterArrival: InterArrival{
 				SendTimeGroupLength:        5 * time.Millisecond,
 				BurstDeltaThreshold:        5 * time.Millisecond,
 				MaxBurstDuration:           100 * time.Millisecond,
 				ArrivalTimeOffsetThreshold: 3 * time.Second,
+				ReorderedResetThreshold:    3,
+				StreamTimeout:              2 * time.Second,
 			},
 			Trendline: Trendline{
 				WindowSize:             20,
@@ -181,27 +216,35 @@ func Default() WebRTC {
 				ThroughputLimitFactor:       1.5,
 				ThroughputLimitOffsetKbps:   10,
 				Beta:                        0.85,
-				MinDecreaseInterval:         200 * time.Millisecond,
+				DecreaseOffsetKbps:          5,
+				MinReductionInterval:        10 * time.Millisecond,
+				MaxReductionInterval:        200 * time.Millisecond,
 				CapacityDeviations:          3,
 				CapacityMinDeviation:        0.4,
+				CapacityMaxDeviation:        2.5,
+				CapacitySampleWeight:        0.05,
 				StaleCapacityAfter:          5 * time.Second,
 				ApplicationLimitedRatio:     0.7,
+				ApplicationLimitedWindow:    500 * time.Millisecond,
 			},
 			Loss: Loss{
-				Window:                   500 * time.Millisecond,
+				MinPackets:               20,
+				IncreaseThresholdPercent: 2,
 				DecreaseThresholdPercent: 10,
 				DecreaseFactor:           0.5,
+				DecreaseInterval:         300 * time.Millisecond,
 			},
 		},
 		Pacing: Pacing{
-			Factor:        1.1,
-			BurstInterval: 40 * time.Millisecond,
-			MaxBurstBytes: 63_000,
-			MaxDebt:       500 * time.Millisecond,
-			MaxQueueTime:  2 * time.Second,
+			Factor:          1.1,
+			BurstInterval:   40 * time.Millisecond,
+			MaxBurstBytes:   63_000,
+			MaxDebt:         500 * time.Millisecond,
+			MaxQueueTime:    2 * time.Second,
+			PaddingDuration: 5 * time.Millisecond,
 		},
 		Retransmission: Retransmission{
-			MaxNacksPerPacket: 10,
+			MaxNacksPerPacket: 100,
 			ResendRTTMargin:   5 * time.Millisecond,
 		},
 		Padding: Padding{
@@ -209,7 +252,7 @@ func Default() WebRTC {
 			PadUpToFactor:          1.2,
 			MinPayloadPaddingBytes: 50,
 			MaxPaddingSizeFactor:   3,
-			PaddingPacketBytes:     224,
+			PaddingPacketBytes:     255,
 		},
 		Keyframes: Keyframes{
 			MinInterval: 300 * time.Millisecond,
@@ -225,6 +268,8 @@ func Default() WebRTC {
 			OvershootWindow:        3 * time.Second,
 			LayoutChangeFrames:     30,
 			LayoutChangeFactor:     1.2,
+			KeyPictureInflation:    false,
+			DegradationPreference:  MaintainFramerate,
 			FrameDropper: FrameDropper{
 				InitialBuffer:        500 * time.Millisecond,
 				OptimalBuffer:        600 * time.Millisecond,
@@ -249,8 +294,8 @@ func Default() WebRTC {
 				RetryInterval:     200 * time.Millisecond,
 				InactivityTimeout: 5 * time.Second,
 			},
-			ReorderHold:        200 * time.Millisecond,
-			MaxPendingPictures: 32,
+			ReorderHold:        0,
+			MaxPendingPictures: 256,
 			TimerInterval:      200 * time.Millisecond,
 		},
 	}

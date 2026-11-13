@@ -32,7 +32,7 @@ func LoopIntoTrackUntil(
 ) {
 	defer src.Close()
 	nextTime := time.Now()
-	var lastKeyframeRequest time.Time
+	keyframes := keyframeThrottle{requested: keyframeRequested, minInterval: minKeyframeInterval}
 
 	for {
 		select {
@@ -41,10 +41,9 @@ func LoopIntoTrackUntil(
 		default:
 		}
 
-		if keyframeRequested != nil && keyframeRequested.Swap(false) {
-			now := time.Now()
-			if skipper, ok := src.(interface{ SkipToKeyframe() bool }); ok && now.Sub(lastKeyframeRequest) >= minKeyframeInterval {
-				lastKeyframeRequest = now
+		keyframes.poll(time.Now())
+		if keyframes.take() {
+			if skipper, ok := src.(interface{ SkipToKeyframe() bool }); ok {
 				skipper.SkipToKeyframe()
 			}
 		}
@@ -68,14 +67,15 @@ func LoopIntoTrackUntil(
 		}
 
 		nextTime = nextTime.Add(dur)
-		if wait := time.Until(nextTime); wait > 0 {
-			timer := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
+		for now := time.Now(); now.Before(nextTime); now = time.Now() {
+			wake := nextTime
+			if boundary := keyframes.boundary(now); !boundary.IsZero() {
+				wake = minTime(wake, boundary)
 			}
+			if !sleepUntil(ctx, wake) {
+				return
+			}
+			keyframes.poll(time.Now())
 		}
 	}
 }

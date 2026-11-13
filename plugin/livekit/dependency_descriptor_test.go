@@ -9,7 +9,7 @@ import (
 	"github.com/rtcbench/rtcbench/pkg/vp9"
 )
 
-// Chromium offers the dependency descriptor for video, and LiveKit then tracks and selects
+// The LiveKit web client offers the dependency descriptor for SVC video, and LiveKit then tracks and selects
 // SVC layers from it; third_party/livekit-sdk-svc/dependency-descriptor.patch lets the SDK's
 // publisher offer it when asked. Without the option nothing changes: LiveKit drops packets
 // without a descriptor once a publisher negotiates it.

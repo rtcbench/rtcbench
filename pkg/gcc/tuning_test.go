@@ -16,8 +16,8 @@ func TestTunedEstimatorUsesBoundsAndInitialRTT(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e.target != 300_000 || e.rtt != 50*time.Millisecond {
-		t.Fatalf("target %.0f rtt %v", e.target, e.rtt)
+	if e.target != 300_000 || e.aimd.rtt != 50*time.Millisecond || e.minimum != 300_000 {
+		t.Fatalf("target %.0f rtt %v minimum %.0f", e.target, e.aimd.rtt, e.minimum)
 	}
 	if _, err := NewTunedBandwidthEstimator(&w, 100_000, 200_000); err == nil {
 		t.Fatal("maximum below the tuned minimum accepted")
@@ -28,7 +28,7 @@ func TestTunedPaddingSizes(t *testing.T) {
 	large := &rtp.Packet{Header: rtp.Header{SSRC: 1, SequenceNumber: 7}, Payload: make([]byte, 1000)}
 	p := tuning.Default().Padding
 	p.MinPayloadPaddingBytes, p.PaddingPacketBytes = 5000, 100
-	packets := paddingPackets(large, 2, 99, 1000, p)
+	packets := paddingPackets(large, paddingStream{ssrc: 2, payloadType: 99}, 1000, p)
 	if len(packets) != 10 {
 		t.Fatalf("got %d packets, want 10 padding-only packets", len(packets))
 	}

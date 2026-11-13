@@ -1,6 +1,7 @@
 package ivf
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -80,43 +81,132 @@ func TestQualityScalerScalesDownOnDroppedPictures(t *testing.T) {
 	}
 }
 
-// A 3 Mbps recording into a 1 Mbps encoder target empties libvpx's buffer within a few
-// pictures; every picture is then dropped until it refills, and every other one until it
-// passes the water mark.
+var evenShares = []temporalShares{
+	{rate: [3]float64{.25, .25, .5}, frames: [3]float64{.25, .25, .5}},
+	{rate: [3]float64{.25, .25, .5}, frames: [3]float64{.25, .25, .5}},
+	{rate: [3]float64{.25, .25, .5}, frames: [3]float64{.25, .25, .5}},
+}
+
+func dropPictures(d *frameDropper, targets []float64, from, pictures int, scale [3]float64, key func(int) bool) []bool {
+	const dur = 40 * time.Millisecond
+	drops := make([]bool, pictures)
+	for i := range pictures {
+		bits := make([]int, len(targets))
+		for sid, target := range targets {
+			bits[sid] = int(target * dur.Seconds() * scale[sid])
+		}
+		drops[i] = d.picture(targets, evenShares, TemporalLayerID(from+i, 3), bits, key(from+i), 100, dur)
+	}
+	return drops
+}
+
+func never(int) bool { return false }
+
+// A recording at three times its encoder target empties libvpx's buffers within a few
+// pictures; whole pictures are then dropped, never more than two before one is encoded.
 func TestFrameDropperFollowsLibvpx(t *testing.T) {
 	d := frameDropper{p: tuning.Default().Encoder.FrameDropper}
-	const dur = 40 * time.Millisecond
-	drops, firstDrop := 0, -1
-	for i := range 50 {
-		if d.picture(1_000_000, 3_000_000/25, dur) {
-			drops++
-			if firstDrop < 0 {
-				firstDrop = i
-			}
+	targets := []float64{200_000, 300_000, 500_000}
+	drops := dropPictures(&d, targets, 0, 150, [3]float64{3, 3, 3}, never)
+	first, total, run := -1, 0, 0
+	for i, dropped := range drops {
+		if !dropped {
+			run = 0
+			continue
+		}
+		total++
+		run++
+		if first < 0 {
+			first = i
+		}
+		if run > 2 {
+			t.Fatalf("picture %d: %d drops in a row", i, run)
 		}
 	}
-	if firstDrop < 5 || firstDrop > 8 || drops < 15 || drops > 40 {
-		t.Fatalf("first drop at picture %d, %d of 50 dropped", firstDrop, drops)
+	if first < 3 || first > 8 || total < 90 || total > 100 {
+		t.Fatalf("first drop at picture %d, %d of 150 dropped", first, total)
 	}
 	d.reset()
-	for i := range 50 {
-		if d.picture(1_000_000, 1_000_000/25, dur) {
+	for i, dropped := range dropPictures(&d, targets, 0, 150, [3]float64{1, 1, 1}, never) {
+		if dropped {
 			t.Fatalf("picture %d dropped on target", i)
 		}
 	}
 }
 
-func TestFrameDropperClearsDecimationOnRecovery(t *testing.T) {
-	d := frameDropper{p: tuning.Default().Encoder.FrameDropper, bitsOff: 100, started: true}
-	if d.picture(1000, 0, time.Millisecond) || d.count != 1 {
-		t.Fatal("first low-buffer picture should be sent")
+func TestFrameDropperDropsForAnyLayer(t *testing.T) {
+	d := frameDropper{p: tuning.Default().Encoder.FrameDropper}
+	drops := dropPictures(&d, []float64{200_000, 300_000, 500_000}, 0, 100, [3]float64{.5, .5, 3}, never)
+	if !slices.Contains(drops, true) {
+		t.Fatal("an overloaded top layer did not drop the picture")
 	}
-	d.bitsOff = 500
-	if d.picture(1000, 0, time.Millisecond) || d.count != 0 {
-		t.Fatal("recovery retained a pending drop")
+	d.reset()
+	if slices.Contains(dropPictures(&d, []float64{200_000, 300_000, 500_000}, 0, 100, [3]float64{3, 3, 3}, func(int) bool { return true }), true) {
+		t.Fatal("a key picture was dropped")
 	}
-	d.bitsOff = 100
-	if d.picture(1000, 0, time.Millisecond) {
-		t.Fatal("new low-buffer period inherited an old drop")
+}
+
+func TestFrameDropperCountsDropsUntilTheSecond(t *testing.T) {
+	d := frameDropper{p: tuning.Default().Encoder.FrameDropper}
+	targets := []float64{200_000, 300_000, 500_000}
+	dropPictures(&d, targets, 0, 1, [3]float64{1, 1, 1}, never)
+	low := func() {
+		for sid := range d.layers {
+			for tl := range d.layers[sid] {
+				d.layers[sid][tl].level = 0
+			}
+		}
+	}
+	low()
+	if !dropPictures(&d, targets, 1, 1, [3]float64{0, 0, 0}, never)[0] {
+		t.Fatal("empty buffers did not drop the picture")
+	}
+	d.layers[0][0].level, d.layers[1][0].level, d.layers[2][0].level = 1e9, 1e9, 1e9
+	dropPictures(&d, targets, 4, 1, [3]float64{0, 0, 0}, never)
+	low()
+	if !dropPictures(&d, targets, 5, 1, [3]float64{0, 0, 0}, never)[0] {
+		t.Fatal("the second drop did not happen")
+	}
+	low()
+	if dropPictures(&d, targets, 6, 1, [3]float64{0, 0, 0}, never)[0] {
+		t.Fatal("the picture after the second drop was dropped")
+	}
+}
+
+func TestFrameDropperDropsAfterEncoding(t *testing.T) {
+	const dur = 40 * time.Millisecond
+	targets := []float64{200_000, 300_000, 500_000}
+	big := []int{200_000 * 2, 0, 0}
+	d := frameDropper{p: tuning.Default().Encoder.FrameDropper}
+	if !d.picture(targets, evenShares, 2, big, false, 100, dur) {
+		t.Fatal("a base layer frame larger than its buffer was encoded")
+	}
+	d = frameDropper{p: tuning.Default().Encoder.FrameDropper}
+	if d.picture(targets, evenShares, 2, big, false, worstQIndex, dur) {
+		t.Fatal("a frame at the worst quantizer was dropped after encoding")
+	}
+	d = frameDropper{p: tuning.Default().Encoder.FrameDropper}
+	if d.picture(targets, evenShares, 2, big, true, 100, dur) {
+		t.Fatal("a key picture was dropped after encoding")
+	}
+}
+
+func TestFrameDropperRestartsLayersThatTurnOn(t *testing.T) {
+	d := frameDropper{p: tuning.Default().Encoder.FrameDropper}
+	dropPictures(&d, []float64{200_000, 300_000, 500_000}, 0, 20, [3]float64{1, 1, 1}, never)
+	dropPictures(&d, []float64{200_000, 300_000}, 20, 20, [3]float64{1, 1, 1}, never)
+	if level := d.layers[2][2].level; level != 0 {
+		t.Fatalf("a layer turned off kept %v bits", level)
+	}
+	if slices.Contains(dropPictures(&d, []float64{200_000, 300_000, 500_000}, 40, 8, [3]float64{1, 1, 1}, never), true) {
+		t.Fatal("a layer turned on again started with an empty buffer")
+	}
+}
+
+func TestDroppedPicturesReportTheLayerFramesLibvpxEmits(t *testing.T) {
+	for _, tc := range []struct{ active, configured, want int }{{3, 3, 2}, {2, 3, 2}, {1, 3, 1}, {2, 2, 1}, {1, 1, 1}} {
+		if got := droppedLayerFrames(tc.active, tc.configured); got != tc.want {
+			t.Errorf("%d of %d layers: %d drop samples want %d", tc.active, tc.configured, got, tc.want)
+		}
 	}
 }

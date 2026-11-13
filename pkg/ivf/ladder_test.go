@@ -116,16 +116,33 @@ func TestLadderKeepsSpatialIndices(t *testing.T) {
 
 func TestOvershootUsesRecordingSharesForEachTemporalLayout(t *testing.T) {
 	l, _ := testLadder(t, 64, 32)
-	for n, layouts := range l.encodings[0].shares {
-		shares := layouts[0]
-		o := newOvershoot(tuning.Default().Encoder)
-		o.configure(shares)
-		for i := range 100 {
-			tid := TemporalLayerID(i, n+1)
-			o.add(time.Unix(0, int64(i)*40_000_000), 1, tid, 5000, 1_000_000, 40*time.Millisecond)
+	e := l.encodings[0]
+	for n, layers := range e.shares {
+		for sid, shares := range layers {
+			var frames float64
+			for _, f := range shares.frames {
+				frames += f
+			}
+			if math.Abs(frames-1) > 1e-9 {
+				t.Fatalf("T%d layer %d frame shares %+v", n+1, sid, shares)
+			}
 		}
-		if factor := o.factor(1); math.Abs(factor-1) > 1e-9 {
-			t.Fatalf("T%d constant-size recording overshoot=%v shares=%+v", n+1, factor, shares)
+		o := newOvershoot(tuning.Default().Encoder)
+		o.configure(layers)
+		allocation := []float64{float64(e.rates[0]), float64(e.rates[1])}
+		var adjusted []float64
+		for i := range 100 {
+			now := time.Unix(0, 0).Add(time.Duration(i) * time.Second / 30)
+			adjusted = o.adjust(now, allocation, nil)
+			tid := TemporalLayerID(i, n+1)
+			for sid, bytes := range []int{600, 1500} {
+				o.add(now, sid, tid, int(float64(bytes)*adjusted[sid]/allocation[sid]), time.Second/30)
+			}
+		}
+		for sid := range allocation {
+			if f := allocation[sid] / adjusted[sid]; math.Abs(f-1) > 1e-3 {
+				t.Fatalf("T%d layer %d of a constant-size recording overshoot=%v shares=%+v", n+1, sid, f, layers[sid])
+			}
 		}
 	}
 }
@@ -221,14 +238,18 @@ func runLadder(t *testing.T, ladder *Ladder, recording string, initial int, drop
 	cancel()
 	synctest.Wait()
 	var packets []ladderPacket
+	var first uint32
 	for len(binding.packets) > 0 {
 		p := <-binding.packets
 		var desc vp9.PayloadDescriptor
 		if err := vp9.ParseVP9PayloadDescriptor(p.payload, &desc); err != nil {
 			t.Fatal(err)
 		}
+		if len(packets) == 0 {
+			first = p.header.Timestamp
+		}
 		// Pictures are 1/30 s, 2999 ticks of the 90 kHz clock.
-		packets = append(packets, ladderPacket{int(p.header.Timestamp / 2999), int(desc.SID), p.payload[len(p.payload)-1]})
+		packets = append(packets, ladderPacket{int((p.header.Timestamp - first) / 2999), int(desc.SID), p.payload[len(p.payload)-1]})
 	}
 	return packets
 }
@@ -276,10 +297,18 @@ func TestLadderChangesEncodingAtKeyPictures(t *testing.T) {
 func TestLadderTurnsLayersOnAtTheirStartRate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l, recording := testLadder(t, 16, 8)
-		// 1.7 Mbps passes the ladder's 1656k three-layer start but not 1.2x it, the margin a
-		// recording alone needs; its budget picks the lowest three-layer encoding.
+		// The encoder target of 1.76 Mbps, less overhead, passes the ladder's 1656k three-layer
+		// start but not 1.2x it, the margin a recording alone needs; its budget picks the lowest
+		// three-layer encoding. At 1.7 Mbps the encoder target stays below the start.
 		top := 0
 		for _, p := range runLadder(t, l, recording, 1_700_000, 0, 1_700_000) {
+			top = max(top, p.sid)
+		}
+		if top != 1 {
+			t.Fatalf("top SID %d at 1.7 Mbps, want two layers", top)
+		}
+		top = 0
+		for _, p := range runLadder(t, l, recording, 1_760_000, 0, 1_760_000) {
 			if p.fill != 'c' {
 				t.Fatalf("picture %d from %q", p.picture, p.fill)
 			}
@@ -293,65 +322,166 @@ func TestLadderTurnsLayersOnAtTheirStartRate(t *testing.T) {
 
 func TestEncoderTargetIsChromiums(t *testing.T) {
 	// 1 Mbps is 100 packets of 1258 bytes a second, each 58 bytes of overhead.
-	if got, want := encoderTarget(1_000_000, 0, tuning.Default().Encoder), 1_000_000-100*58*8; got != want {
+	if got, want := encoderTarget(1_000_000, 0, 0, tuning.Default().Encoder), 1_000_000-100*58*8; got != want {
 		t.Fatalf("encoderTarget=%d want %d", got, want)
 	}
-	if got, want := encoderTarget(1_000_000, .1, tuning.Default().Encoder), int(float64(1_000_000-100*58*8)*.9); got != want {
+	if got, want := encoderTarget(1_000_000, .1, 0, tuning.Default().Encoder), int(float64(1_000_000-100*58*8)*.9); got != want {
 		t.Fatalf("with 10%% retransmissions: %d want %d", got, want)
 	}
-	if got, want := encoderTarget(1_000_000, .8, tuning.Default().Encoder), (1_000_000-100*58*8)/2; got != want {
+	if got, want := encoderTarget(1_000_000, .8, 0, tuning.Default().Encoder), (1_000_000-100*58*8)/2; got != want {
 		t.Fatalf("retransmission share is capped at half: %d want %d", got, want)
+	}
+	if got, want := encoderTarget(1_000_000, .1, 8_000, tuning.Default().Encoder), int(float64(1_000_000-100*58*8)*.9)-8_000; got != want {
+		t.Fatalf("with 8 kbps of packetization overhead: %d want %d", got, want)
+	}
+	if got, want := encoderTarget(1_000_000, 0, 900_000, tuning.Default().Encoder), (1_000_000-100*58*8)/2; got != want {
+		t.Fatalf("packetization overhead is capped at half: %d want %d", got, want)
+	}
+}
+
+func TestPacketizationRateFollowsRateStatistics(t *testing.T) {
+	var w rateWindow
+	start := time.Unix(0, 0)
+	if w.rate(start) != 0 {
+		t.Fatal("rate without samples")
+	}
+	w.add(start, 100)
+	if w.rate(start.Add(500*time.Millisecond)) != 0 {
+		t.Fatal("one sample in a window that has not filled has no rate")
+	}
+	w.add(start.Add(499*time.Millisecond), 100)
+	if got := w.rate(start.Add(499 * time.Millisecond)); math.Abs(got-200*8/0.5) > 1e-9 {
+		t.Fatalf("rate over the first 500 ms: %v", got)
+	}
+	if got := w.rate(start.Add(1200 * time.Millisecond)); math.Abs(got-100*8) > 1e-9 {
+		t.Fatalf("after the first sample leaves the 1 s window: %v", got)
+	}
+	if got := w.rate(start.Add(1499 * time.Millisecond)); got != 0 {
+		t.Fatalf("an empty window: %v", got)
+	}
+}
+
+func TestSpatialLayerMinBitrateIsSvcConfigs(t *testing.T) {
+	for _, tc := range []struct{ sid, w, h, want int }{
+		{0, 480, 270, 30_000},
+		{1, 960, 540, 337_000},
+		{2, 1920, 1080, 769_000},
+		{1, 640, 360, 193_000},
+		{2, 1280, 720, 481_000},
+		{1, 160, 90, 30_000},
+	} {
+		if got := spatialLayerMinBitrate(tc.sid, tc.w, tc.h); got != tc.want {
+			t.Errorf("layer %d at %dx%d: %d want %d", tc.sid, tc.w, tc.h, got, tc.want)
+		}
 	}
 }
 
 func TestOvershootFollowsEncoderBitrateAdjuster(t *testing.T) {
-	// At 1 Mbps and 25 fps the ideal pictures are 10000, 5000 and 2500 bytes for temporal
-	// layers 0, 1 and 2, which come in the order 0, 2, 1, 2.
-	sizes := map[uint8]int{0: 10_000, 1: 5_000, 2: 2_500}
-	run := func(o *overshoot, from, pictures int, scale func(picture int) float64) time.Time {
-		o.configure(temporalShares{rate: [3]float64{.5, .25, .25}, frames: [3]float64{.25, .25, .5}})
-		start := time.Unix(0, 0)
-		for i := from; i < from+pictures; i++ {
-			tid := TemporalLayerID(i, 3)
-			o.add(start.Add(time.Duration(i)*40*time.Millisecond), 2, tid, int(float64(sizes[tid])*scale(i)), 1_000_000, 40*time.Millisecond)
+	// The temporal layers take half, a quarter and a quarter of the rate and come in the order
+	// 0, 2, 1, 2; at 25 fps each frame's ideal size is its layer's target over its frame rate.
+	shares := temporalShares{rate: [3]float64{.5, .25, .25}, frames: [3]float64{.25, .25, .5}}
+	start := time.Unix(0, 0)
+	at := func(i int) time.Time { return start.Add(time.Duration(i) * 40 * time.Millisecond) }
+	allocation := []float64{1_000_000, 2_000_000, 4_000_000}
+	feed := func(o *overshoot, i, layers int, scale float64) {
+		tid := TemporalLayerID(i, 3)
+		for sid := range layers {
+			ideal := o.spatial[sid].temporal[tid].target * .04 / shares.frames[tid] / 8
+			o.add(at(i), sid, tid, int(ideal*scale), 40*time.Millisecond)
 		}
-		return start.Add(time.Duration(from+pictures-1) * 40 * time.Millisecond)
+	}
+	fixed := func(o *overshoot, from, pictures int, scale func(int) float64) {
+		o.configure([]temporalShares{shares})
+		o.layout(1)
+		for i := from; i < from+pictures; i++ {
+			for tl := range 3 {
+				o.spatial[0].temporal[tl].setTarget(at(i), allocation[0]*shares.rate[tl])
+			}
+			feed(o, i, 1, scale(i))
+		}
+	}
+	run := func(o *overshoot, from, pictures, layers int, scale float64) []float64 {
+		o.configure([]temporalShares{shares, shares, shares})
+		for i := from; i < from+pictures; i++ {
+			o.adjust(at(i), allocation[:layers], nil)
+			feed(o, i, layers, scale)
+		}
+		return o.adjust(at(from+pictures), allocation[:layers], nil)
+	}
+	factors := func(adjusted []float64) []float64 {
+		out := make([]float64, len(adjusted))
+		for i := range adjusted {
+			out[i] = allocation[i] / adjusted[i]
+		}
+		return out
 	}
 	same := func(int) float64 { return 1 }
+
 	o := newOvershoot(tuning.Default().Encoder)
-	run(&o, 0, 29, same)
-	if f := o.factor(2); f != 1.2 {
-		t.Fatalf("factor %v before 30 pictures of the layout", f)
+	fixed(&o, 0, 29, same)
+	if f := o.factor(at(29), 0); f != 1.2 {
+		t.Fatalf("factor %v before 30 layer frames of the layout", f)
 	}
-	run(&o, 29, 71, same)
-	if f := o.factor(2); math.Abs(f-1) > 1e-9 {
-		t.Fatalf("pictures on target: factor %v", f)
+	fixed(&o, 29, 71, same)
+	if f := o.factor(at(100), 0); math.Abs(f-1) > 1e-9 {
+		t.Fatalf("frames on target: factor %v", f)
 	}
-	if f := o.factor(3); f != 1.2 {
-		t.Fatalf("another layout: %v", f)
-	}
-	// A key picture five times its ideal size is charged to the next base-layer picture.
-	run(&o, 100, 1, func(int) float64 { return 5 })
-	run(&o, 101, 30, same)
+	// A key picture five times its ideal size is charged to the next base-layer frame.
+	fixed(&o, 100, 1, func(int) float64 { return 5 })
+	fixed(&o, 101, 30, same)
 	base := 0
-	for _, f := range o.temporal[0].factors {
-		if f.factor > 1.001 {
+	for _, s := range o.spatial[0].temporal[0].factors {
+		if s.factor > 1.001 {
 			base++
 		}
 	}
-	want := 1 + .5*4/float64(len(o.temporal[0].factors))
-	if f := o.factor(2); base != 1 || math.Abs(f-want) > 1e-9 {
+	if f, want := o.factor(at(131), 0), 1+.5*4/float64(len(o.spatial[0].temporal[0].factors)); base != 1 || math.Abs(f-want) > 1e-3 {
 		t.Fatalf("after a key picture: factor %v want %v (%d overshooting)", f, want, base)
 	}
 	steady := newOvershoot(tuning.Default().Encoder)
-	run(&steady, 0, 100, func(int) float64 { return 1.5 })
-	if f := steady.factor(2); math.Abs(f-1.5) > 1e-9 {
+	fixed(&steady, 0, 100, func(int) float64 { return 1.5 })
+	if f := steady.factor(at(100), 0); math.Abs(f-1.5) > 1e-3 {
 		t.Fatalf("output at 1.5x: factor %v", f)
 	}
 	high := newOvershoot(tuning.Default().Encoder)
-	run(&high, 0, 100, func(int) float64 { return 3 })
-	if f := high.factor(2); f != 2 {
+	fixed(&high, 0, 100, func(int) float64 { return 3 })
+	if f := high.factor(at(100), 0); f != 2 {
 		t.Fatalf("output at 3x: factor %v want the 2x limit", f)
+	}
+	if f := allocation[0] / high.adjust(at(100), allocation[:1], []float64{800_000})[0]; math.Abs(f-1.25) > 1e-9 {
+		t.Fatalf("the layer minimum limits the factor: %v", f)
+	}
+	if got := high.adjust(at(100), []float64{100_000}, []float64{200_000})[0]; got != 50_000 {
+		t.Fatalf("a minimum above the allocation limits nothing: %v", got)
+	}
+
+	three := newOvershoot(tuning.Default().Encoder)
+	if f := factors(run(&three, 0, 9, 3, 1)); math.Abs(f[0]-1.2) > 1e-9 {
+		t.Fatalf("27 layer frames: %v", f)
+	}
+	if f := factors(run(&three, 9, 1, 3, 1)); math.Abs(f[0]-1) > 1e-9 || math.Abs(f[2]-1) > 1e-9 {
+		t.Fatalf("after 30 layer frames: %v", f)
+	}
+	two := newOvershoot(tuning.Default().Encoder)
+	run(&two, 0, 100, 2, 1.5)
+	samples := len(two.spatial[0].temporal[0].factors)
+	if f := factors(run(&two, 100, 1, 3, 1.5)); math.Abs(f[0]-1.2) > 1e-9 {
+		t.Fatalf("a new layer restarts the layout count: %v", f)
+	}
+	if got := len(two.spatial[0].temporal[0].factors); got < samples {
+		t.Fatalf("a new layer reset the base layer's detector: %d samples, had %d", got, samples)
+	}
+	f := factors(run(&two, 101, 30, 3, 1.5))
+	if f[0] < 1.3 || f[1] < 1.3 {
+		t.Fatalf("the lower layers lost their overshoot history: %v", f)
+	}
+	two.configure([]temporalShares{shares, shares, shares})
+	if g := factors(two.adjust(at(131), allocation, nil)); math.Abs(g[0]-f[0]) > 1e-9 {
+		t.Fatalf("new shares from another encoding changed the factor: %v, was %v", g, f)
+	}
+	two.reset()
+	if g := factors(two.adjust(at(131), allocation, nil)); math.Abs(g[0]-1.2) > 1e-9 {
+		t.Fatalf("a reconfigured encoder keeps its factor: %v", g)
 	}
 }
 
