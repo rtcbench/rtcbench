@@ -63,13 +63,14 @@ func (c *Client) startPion(state *model.ConnectionState, impairment *pionutil.Im
 	var useSVC bool
 	var svcCfg ivfpkg.SVCConfig
 	var getTargetBitrate func() int
-	var apiOpts []pionutil.Option
+	apiOpts := []pionutil.Option{pionutil.WithTuning(c.tuning)}
 	keyframeRequested := &atomic.Bool{}
 	if state.Sender {
 		apiOpts = append(apiOpts, pionutil.WithKeyframeRequested(keyframeRequested))
 		svc := ivfpkg.ResolveSVC(state.CameraPaths, c.svcConfig.Mode, c.svcConfig.SpatialLayers, c.svcConfig.TemporalLayers, ivfpkg.DefaultSVCTargetBitrateBps)
 		useSVC = svc.Enabled
 		svcCfg = svc.Config
+		svcCfg.Tuning = c.tuning
 		svcCfg.KeyframeRequested = keyframeRequested
 		if useSVC {
 			padding := &gcc.Padding{}
@@ -79,7 +80,8 @@ func (c *Client) startPion(state *model.ConnectionState, impairment *pionutil.Im
 			svcCfg.SendCounts = padding.SendCounts
 			svcCfg.PaddingBitrateBps = ivfpkg.PadUpToBitrate(svcCfg)
 			svcCfg.Pad = padding.Pad
-			factories, getBitrate, err := gcc.SenderFactories(svcCfg.TargetBitrateBps, gcc.MaxBitrateFor(svcCfg.TargetBitrateBps), padding)
+			start, _, maximum := c.tuning.BandwidthEstimation.Bounds(svcCfg.TargetBitrateBps)
+			factories, getBitrate, err := gcc.SenderFactories(c.tuning, start, maximum, padding)
 			if err != nil {
 				return nil, nil, fmt.Errorf("build interceptors: %w", err)
 			}
@@ -216,7 +218,7 @@ func (c *Client) startPion(state *model.ConnectionState, impairment *pionutil.Im
 		} else if sampleTrack != nil {
 			startPublishLoop = func() context.CancelFunc {
 				loopCtx, cancel := context.WithCancel(context.Background())
-				go ivfpkg.LoopIntoTrackUntil(loopCtx, state.Log, sampleTrack, state.FrameSource, keyframeRequested)
+				go ivfpkg.LoopIntoTrackUntil(loopCtx, state.Log, sampleTrack, state.FrameSource, keyframeRequested, c.tuning.Keyframes.MinInterval)
 				return cancel
 			}
 		}
@@ -261,6 +263,7 @@ func (c *Client) startPion(state *model.ConnectionState, impairment *pionutil.Im
 			RoomID:             state.RoomName,
 			UserID:             state.Nickname,
 			Logger:             state.Log,
+			Receiver:           &c.tuning.Receiver,
 			SendPLI: func() {
 				if writeErr := pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(ssrc)}}); writeErr != nil {
 					state.Log.Errorf("[rtcp] WritePLI: %v", writeErr)

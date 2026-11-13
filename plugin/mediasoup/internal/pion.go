@@ -8,10 +8,11 @@ import (
 	"github.com/rtcbench/rtcbench/pkg/gcc"
 	"github.com/rtcbench/rtcbench/pkg/log"
 	"github.com/rtcbench/rtcbench/pkg/pionutil"
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 )
 
-func newAPI(clientIP string, vp9PT uint8, impairment *pionutil.ImpairmentBinding, extra ...pionutil.Option) (*webrtc.API, error) {
-	opts := append([]pionutil.Option{}, extra...)
+func newAPI(t *tuning.WebRTC, clientIP string, vp9PT uint8, impairment *pionutil.ImpairmentBinding, extra ...pionutil.Option) (*webrtc.API, error) {
+	opts := append([]pionutil.Option{pionutil.WithTuning(t)}, extra...)
 	if impairment != nil {
 		opts = append(opts, pionutil.WithImpairment(impairment))
 	}
@@ -19,10 +20,10 @@ func newAPI(clientIP string, vp9PT uint8, impairment *pionutil.ImpairmentBinding
 }
 
 // StartSendPCSimple creates a PeerConnection with a VP9 sample track (no SVC/GCC).
-func StartSendPCSimple(l *log.Logger, clientIP string, vp9PT uint8, impairment *pionutil.ImpairmentBinding, keyframeRequested *atomic.Bool) (
+func StartSendPCSimple(l *log.Logger, t *tuning.WebRTC, clientIP string, vp9PT uint8, impairment *pionutil.ImpairmentBinding, keyframeRequested *atomic.Bool) (
 	*webrtc.PeerConnection, *webrtc.TrackLocalStaticSample, string, error,
 ) {
-	api, err := newAPI(clientIP, vp9PT, impairment, pionutil.WithKeyframeRequested(keyframeRequested))
+	api, err := newAPI(t, clientIP, vp9PT, impairment, pionutil.WithKeyframeRequested(keyframeRequested))
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -58,15 +59,16 @@ func StartSendPCSimple(l *log.Logger, clientIP string, vp9PT uint8, impairment *
 // StartSendPC creates a PeerConnection with a VP9 send track and GCC
 // bandwidth estimation. Returns the PC, RTP track, bandwidth getter, and
 // the offer SDP.
-func StartSendPC(l *log.Logger, clientIP string, vp9PT uint8, initialBitrateBps int, impairment *pionutil.ImpairmentBinding, keyframeRequested *atomic.Bool, padding *gcc.Padding) (
+func StartSendPC(l *log.Logger, t *tuning.WebRTC, clientIP string, vp9PT uint8, contentBitrateBps int, impairment *pionutil.ImpairmentBinding, keyframeRequested *atomic.Bool, padding *gcc.Padding) (
 	*webrtc.PeerConnection, *webrtc.TrackLocalStaticRTP, func() int, string, error,
 ) {
-	factories, getBitrate, err := gcc.SenderFactories(initialBitrateBps, gcc.MaxBitrateFor(initialBitrateBps), padding)
+	start, _, maximum := tuning.OrDefault(t).BandwidthEstimation.Bounds(contentBitrateBps)
+	factories, getBitrate, err := gcc.SenderFactories(t, start, maximum, padding)
 	if err != nil {
 		return nil, nil, nil, "", fmt.Errorf("build interceptors: %w", err)
 	}
 
-	api, err := newAPI(clientIP, vp9PT, impairment,
+	api, err := newAPI(t, clientIP, vp9PT, impairment,
 		pionutil.WithInterceptors(factories),
 		pionutil.WithKeyframeRequested(keyframeRequested),
 	)
@@ -105,8 +107,8 @@ func StartSendPC(l *log.Logger, clientIP string, vp9PT uint8, initialBitrateBps 
 
 // StartRecvPC creates a PeerConnection for receiving tracks. It forces the
 // DTLS answering role to client (active) to work with mediasoup ICE Lite.
-func StartRecvPC(l *log.Logger, clientIP string, vp9PT uint8, impairment *pionutil.ImpairmentBinding) (*webrtc.PeerConnection, error) {
-	api, err := newAPI(clientIP, vp9PT, impairment, pionutil.WithForceActiveDTLS())
+func StartRecvPC(l *log.Logger, t *tuning.WebRTC, clientIP string, vp9PT uint8, impairment *pionutil.ImpairmentBinding) (*webrtc.PeerConnection, error) {
+	api, err := newAPI(t, clientIP, vp9PT, impairment, pionutil.WithForceActiveDTLS())
 	if err != nil {
 		return nil, err
 	}

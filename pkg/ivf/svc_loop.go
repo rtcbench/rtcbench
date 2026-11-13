@@ -10,6 +10,7 @@ import (
 	vp9hdr "github.com/pion/rtp/codecs/vp9"
 	"github.com/pion/webrtc/v4"
 	"github.com/rtcbench/rtcbench/pkg/log"
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 	"github.com/rtcbench/rtcbench/pkg/vp9"
 )
 
@@ -21,9 +22,7 @@ type SVCConfig struct {
 	Heights           []uint16 // resolution per spatial layer
 	TargetBitrateBps  int      // encoding bitrate for the full layer set (used for layer selection)
 	LayerBitratesBps  []int
-	HysteresisFactor  float64
-	PacingFactor      float64
-	BurstInterval     time.Duration
+	Tuning            *tuning.WebRTC
 	// PaddingBitrateBps pads up to min(it, target) through Pad; see PadUpToBitrate. Pad is
 	// called every picture and returns the padding and retransmissions sent since its last call.
 	PaddingBitrateBps int
@@ -37,15 +36,18 @@ type SVCConfig struct {
 	KeyframeRequested *atomic.Bool
 }
 
+var defaultTuning = tuning.Default()
+
+func (c SVCConfig) tuning() *tuning.WebRTC {
+	if c.Tuning != nil {
+		return c.Tuning
+	}
+	return &defaultTuning
+}
+
 const (
 	svcMTU                     = 1200
 	DefaultSVCTargetBitrateBps = 3_500_000
-	DefaultLayerHysteresis     = 1.2
-	DefaultPacingFactor        = 1.1
-	DefaultBurstInterval       = 40 * time.Millisecond
-	maxBurstBytes              = 63_000
-	maxDebtDuration            = 500 * time.Millisecond
-	spatialRateScalingFactor   = 0.55
 	rtpHeaderBytes             = 12
 )
 
@@ -116,10 +118,11 @@ func SVCLoopIntoTrackUntil(
 	var lastKeyframeRequest time.Time
 
 	numActive := 0
-	pc := newPacer(cfg.PacingFactor, cfg.BurstInterval)
-	pad := &padder{upTo: cfg.PaddingBitrateBps}
+	t := cfg.tuning()
+	pc := newPacer(t.Pacing)
+	pad := &padder{upTo: cfg.PaddingBitrateBps, maxDebt: t.Pacing.MaxDebt}
 	var ladder *ladderSource
-	var over overshoot
+	over := newOvershoot(t.Encoder)
 	var inflated inflation
 	var sends sendWindow
 	if cfg.Ladder != nil {
@@ -129,12 +132,12 @@ func SVCLoopIntoTrackUntil(
 	// Chromium's quality scaler lowers the capture resolution when the encoder's quantizer
 	// runs high; a ladder encoded at more than one resolution lets the sender follow it.
 	var scaler *qualityScaler
-	var dropper frameDropper
+	dropper := frameDropper{p: t.Encoder.FrameDropper}
 	family := 0
 	if ladder != nil {
 		family = cfg.Ladder.encodings[len(cfg.Ladder.encodings)-1].base
 		if len(cfg.Ladder.families) > 1 {
-			scaler = newQualityScaler(time.Now())
+			scaler = newQualityScaler(time.Now(), t.Encoder.QualityScaler)
 		}
 	}
 
@@ -147,7 +150,7 @@ func SVCLoopIntoTrackUntil(
 
 		if cfg.KeyframeRequested != nil && cfg.KeyframeRequested.Swap(false) {
 			now := time.Now()
-			if skipper, ok := src.(interface{ SkipToKeyframe() bool }); ok && now.Sub(lastKeyframeRequest) >= minKeyframeSendInterval {
+			if skipper, ok := src.(interface{ SkipToKeyframe() bool }); ok && now.Sub(lastKeyframeRequest) >= t.Keyframes.MinInterval {
 				lastKeyframeRequest = now
 				skipper.SkipToKeyframe()
 			}
@@ -202,7 +205,7 @@ func SVCLoopIntoTrackUntil(
 			// Chromium's encoder holds its output to the target less overhead and retransmissions,
 			// divided by how far it overshot. The encoding that, at its inflated rate, fits that
 			// budget stands in for it.
-			budget := float64(encoderTarget(target, sends.retransmissionShare())) / over.factor(numActive) / inflated.factor()
+			budget := float64(encoderTarget(target, sends.retransmissionShare(), t.Encoder)) / over.factor(numActive) / inflated.factor()
 			if subFrames, err = vp9.ParseSuperframe(ladder.use(cfg.Ladder.encodingFor(numActive, int(budget), family))); err != nil {
 				l.Errorf("[ivf-svc] ParseSuperframe: %v", err)
 				return
@@ -212,7 +215,7 @@ func SVCLoopIntoTrackUntil(
 				over.configure(enc.shares[max(1, min(3, cfg.NumTemporalLayers))-1][min(numActive, len(enc.rates))-1])
 			}
 			l.Debugf("[ivf-svc] target %d encoder %d overshoot %.2f inflation %.2f budget %.0f: %d layers of %dp at %d bps",
-				target, encoderTarget(target, sends.retransmissionShare()), over.factor(numActive), inflated.factor(), budget, numActive, family*4, cfg.Ladder.rate(ladder.encoding, numActive))
+				target, encoderTarget(target, sends.retransmissionShare(), t.Encoder), over.factor(numActive), inflated.factor(), budget, numActive, family*4, cfg.Ladder.rate(ladder.encoding, numActive))
 		}
 		baseLayers := numActive
 		payloader.Config.NumSpatialLayers = numActive
@@ -258,7 +261,7 @@ func SVCLoopIntoTrackUntil(
 			if targetBitrate != nil {
 				target = targetBitrate()
 			}
-			rate := pacingRate(pc.factor, target, frameBytes, time.Since(nextTime))
+			rate := pc.rate(target, frameBytes, time.Since(nextTime))
 			if wait := time.Until(pc.nextSendTime(time.Now(), rate)); wait > 0 {
 				timer := time.NewTimer(wait)
 				select {
@@ -292,7 +295,7 @@ func SVCLoopIntoTrackUntil(
 			// Pad also reports the retransmissions since the last call, which Chromium's pacer
 			// charges as they leave; asking every picture keeps them from arriving as one charge.
 			if sent := cfg.Pad(left); sent > 0 {
-				pc.onSent(time.Now(), sent, pacingRate(pc.factor, target, 0, 0))
+				pc.onSent(time.Now(), sent, pc.rate(target, 0, 0))
 				pad.charge(time.Now(), sent, padRate)
 			}
 		}
@@ -301,7 +304,7 @@ func SVCLoopIntoTrackUntil(
 			// The encoder's view of this picture: what libvpx would have dropped at Chromium's
 			// encoder target, else each layer frame's quantizer, all at one time.
 			now := time.Now()
-			if dropper.picture(float64(encoderTarget(target, sends.retransmissionShare()))/over.factor(numActive), encodedBytes*8, dur) {
+			if dropper.picture(float64(encoderTarget(target, sends.retransmissionShare(), t.Encoder))/over.factor(numActive), encodedBytes*8, dur) {
 				scaler.dropped()
 			} else {
 				for _, data := range sent {
@@ -319,7 +322,7 @@ func SVCLoopIntoTrackUntil(
 		}
 
 		if ladder != nil {
-			adjusted := float64(encoderTarget(target, sends.retransmissionShare())) / over.factor(numActive)
+			adjusted := float64(encoderTarget(target, sends.retransmissionShare(), t.Encoder)) / over.factor(numActive)
 			over.add(time.Now(), numActive, tid, encodedBytes, adjusted, dur)
 			inflated.add(time.Now(), encodedBytes, float64(cfg.Ladder.rate(ladder.encoding, numActive))*dur.Seconds()/8)
 			if cfg.SendCounts != nil {
@@ -342,9 +345,10 @@ func SVCLoopIntoTrackUntil(
 // min(pad-up-to, target) whenever media alone is below it, with the debt capped at
 // 500 ms.
 type padder struct {
-	upTo int
-	debt float64
-	last time.Time
+	upTo    int
+	debt    float64
+	last    time.Time
+	maxDebt time.Duration
 }
 
 func (p *padder) rate(target int) float64 {
@@ -356,7 +360,7 @@ func (p *padder) charge(now time.Time, size int, rate float64) {
 		p.debt = max(0, p.debt-now.Sub(p.last).Seconds()*rate/8)
 	}
 	p.last = now
-	p.debt = min(p.debt+float64(size), maxDebtDuration.Seconds()*rate/8)
+	p.debt = min(p.debt+float64(size), p.maxDebt.Seconds()*rate/8)
 }
 
 // isRawKeyframe parses a VP9 frame header to determine if the frame is a keyframe.
@@ -417,7 +421,7 @@ func LayerBitrates(cfg SVCConfig) []int {
 		copy(out, cfg.LayerBitratesBps)
 		return out
 	}
-	return SplitBitrate(n, cfg.TargetBitrateBps, spatialRateScalingFactor)
+	return SplitBitrate(n, cfg.TargetBitrateBps, cfg.tuning().Layers.SpatialRateScaling)
 }
 
 // LayerStartBitrates returns the lowest total rate that enables each number of spatial
@@ -437,18 +441,15 @@ func LayerStartBitrates(cfg SVCConfig) []int {
 }
 
 // PadUpToBitrate is Chromium's SVC pad-up-to rate (video_send_stream_impl.cc
-// CalculateMaxPadBitrateBps): the layer hysteresis times the lowest total rate
+// CalculateMaxPadBitrateBps): the pad-up-to factor times the lowest total rate
 // that enables every spatial layer.
 func PadUpToBitrate(cfg SVCConfig) int {
+	p := cfg.tuning().Padding
 	starts := LayerStartBitrates(cfg)
-	if len(starts) < 2 {
+	if !p.Enabled || len(starts) < 2 {
 		return 0
 	}
-	hysteresis := cfg.HysteresisFactor
-	if hysteresis == 0 {
-		hysteresis = DefaultLayerHysteresis
-	}
-	return int(max(hysteresis, 1)*float64(starts[len(starts)-1]) + .5)
+	return int(max(p.PadUpToFactor, 1)*float64(starts[len(starts)-1]) + .5)
 }
 
 func findNumEnabledLayers(targetBps int, starts []int) int {
@@ -479,10 +480,7 @@ func selectFromStarts(targetBps int, starts []int, cfg SVCConfig, lastActive int
 		return 1
 	}
 
-	hysteresis := cfg.HysteresisFactor
-	if hysteresis == 0 {
-		hysteresis = DefaultLayerHysteresis
-	}
+	hysteresis := cfg.tuning().Layers.Hysteresis
 	if hysteresis < 1 || cfg.Ladder != nil {
 		// Chromium's SvcRateAllocator turns layers on at their start rate. A recording
 		// alone needs a margin there; a ladder's encodings fit their budget as Chromium's
@@ -506,31 +504,22 @@ func selectLayers(bitrateBps int, cfg SVCConfig, lastActive int) (maxSID, maxTID
 }
 
 type pacer struct {
-	factor      float64
-	burst       time.Duration
-	debtBytes   float64
-	lastProcess time.Time
+	factor        float64
+	burst         time.Duration
+	maxBurstBytes int
+	maxDebt       time.Duration
+	maxQueueTime  time.Duration
+	debtBytes     float64
+	lastProcess   time.Time
 }
 
-func newPacer(factor float64, burst time.Duration) *pacer {
-	if factor <= 0 {
-		factor = DefaultPacingFactor
-	}
-	if burst == 0 {
-		burst = DefaultBurstInterval
-	}
-	if burst < 0 {
-		burst = 0
-	}
-	return &pacer{factor: factor, burst: burst}
+func newPacer(t tuning.Pacing) *pacer {
+	return &pacer{factor: t.Factor, burst: max(t.BurstInterval, 0), maxBurstBytes: t.MaxBurstBytes, maxDebt: t.MaxDebt, maxQueueTime: t.MaxQueueTime}
 }
 
-func pacingRate(factor float64, targetBps int, frameBytes int, queuedFor time.Duration) int {
-	if factor <= 0 {
-		factor = DefaultPacingFactor
-	}
-	rate := int(factor * float64(targetBps))
-	remaining := max(time.Millisecond, 2*time.Second-max(0, queuedFor))
+func (p *pacer) rate(targetBps int, frameBytes int, queuedFor time.Duration) int {
+	rate := int(p.factor * float64(targetBps))
+	remaining := max(time.Millisecond, p.maxQueueTime-max(0, queuedFor))
 	rate = max(rate, int(float64(frameBytes*8)/remaining.Seconds()))
 	if rate <= 0 {
 		rate = 1
@@ -558,7 +547,7 @@ func (p *pacer) nextSendTime(now time.Time, rateBps int) time.Time {
 	}
 	drainTime := time.Duration(p.debtBytes * 8 / float64(rateBps) * float64(time.Second))
 	burst := p.burst
-	if maxBurst := time.Duration(float64(maxBurstBytes) * 8 / float64(rateBps) * float64(time.Second)); maxBurst < burst {
+	if maxBurst := time.Duration(float64(p.maxBurstBytes) * 8 / float64(rateBps) * float64(time.Second)); maxBurst < burst {
 		burst = maxBurst
 	}
 	if drainTime <= burst {
@@ -570,7 +559,7 @@ func (p *pacer) nextSendTime(now time.Time, rateBps int) time.Time {
 func (p *pacer) onSent(now time.Time, sizeBytes int, rateBps int) {
 	p.drain(now, rateBps)
 	p.debtBytes += float64(sizeBytes)
-	if maxDebt := maxDebtDuration.Seconds() * float64(rateBps) / 8; p.debtBytes > maxDebt {
+	if maxDebt := p.maxDebt.Seconds() * float64(rateBps) / 8; p.debtBytes > maxDebt {
 		p.debtBytes = maxDebt
 	}
 }

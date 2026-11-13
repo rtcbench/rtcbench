@@ -17,6 +17,7 @@ import (
 	"github.com/rtcbench/rtcbench/pkg/ivf"
 	"github.com/rtcbench/rtcbench/pkg/log"
 	"github.com/rtcbench/rtcbench/pkg/pionutil"
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 	"github.com/rtcbench/rtcbench/pkg/viewer"
 	"github.com/rtcbench/rtcbench/pkg/vp9"
 	"github.com/rtcbench/rtcbench/plugin/livekit/deployment"
@@ -51,6 +52,7 @@ type Plugin struct {
 	impairmentRouter   *pionutil.ImpairmentRouter
 	maxSubscriptions   int // 0 = unlimited
 	observeReceiverRTT func(string, time.Duration)
+	tuning             *tuning.WebRTC
 
 	subscriptionCount int32 // atomic
 }
@@ -86,6 +88,7 @@ func (p *Plugin) Setup(ctx context.Context, e rtcbench.PluginEnv) error {
 	p.recordingDirectory = e.Config().Spec.Conference.Recording.Directory
 	p.statsBufferSize = e.Config().Spec.Conference.StatsBufferSize
 	p.svcConfig = e.Config().Spec.Conference.Cameras.SVC
+	p.tuning = e.Config().Spec.Tuning()
 
 	pcapDir, err := rtcbench.SetupPacketCaptureDir(e.Config().Spec.Conference.PacketCapture)
 	if err != nil {
@@ -319,12 +322,13 @@ func (p *Plugin) connectSenderRoom(ctx context.Context, l *log.Logger, roomID, u
 
 	if svc.Enabled {
 		// Build interceptor chain: SDK defaults + GCC bandwidth estimation.
-		interceptors, getBitrate, err := lkinternal.SenderInterceptors(svc.Config.TargetBitrateBps, gcc.MaxBitrateFor(svc.Config.TargetBitrateBps), padding)
+		start, _, maximum := p.tuning.BandwidthEstimation.Bounds(svc.Config.TargetBitrateBps)
+		interceptors, getBitrate, err := lkinternal.SenderInterceptors(p.tuning, start, maximum, padding)
 		if err != nil {
 			return nil, nil, fmt.Errorf("%w: build interceptors: %v", rtcbench.ErrCannotJoinRoom, err)
 		}
 		getTargetBitrate = getBitrate
-		if svc.Config.NumSpatialLayers == 3 && svc.Config.NumTemporalLayers == 3 {
+		if p.tuning.Layers.DependencyDescriptor && svc.Config.NumSpatialLayers == 3 && svc.Config.NumTemporalLayers == 3 {
 			// Above the estimator, so its padding copies carry the descriptor too. Offered only
 			// with it: LiveKit drops packets without one once a publisher negotiates it.
 			interceptors = append(interceptors, vp9.DependencyDescriptorFactory{Widths: svc.Config.Widths, Heights: svc.Config.Heights})
@@ -359,6 +363,7 @@ func (p *Plugin) publishVideo(ctx context.Context, l *log.Logger, room *lksdk.Ro
 
 	svc := ivf.ResolveSVC(p.cameras.Paths(), p.svcConfig.Mode, p.svcConfig.SpatialLayers, p.svcConfig.TemporalLayers, ivf.DefaultSVCTargetBitrateBps)
 	svc.Config.KeyframeRequested = keyframeRequested
+	svc.Config.Tuning = p.tuning
 	if svc.Enabled {
 		if err := ivf.UseLadder(&svc.Config, p.cameras.Paths(), p.svcConfig.Ladder); err != nil {
 			return "", nil, fmt.Errorf("%w: %v", rtcbench.ErrCannotJoinRoom, err)
@@ -415,7 +420,7 @@ func (p *Plugin) publishVideo(ctx context.Context, l *log.Logger, room *lksdk.Ro
 			cancel()
 			return "", nil, fmt.Errorf("%w: publish track: %v", rtcbench.ErrCannotJoinRoom, err)
 		}
-		go ivf.LoopIntoTrackUntil(loopCtx, l, sampleTrack, p.cameras.NewSource(), keyframeRequested)
+		go ivf.LoopIntoTrackUntil(loopCtx, l, sampleTrack, p.cameras.NewSource(), keyframeRequested, p.tuning.Keyframes.MinInterval)
 		return publication.SID(), cancel, nil
 	}
 }
@@ -465,6 +470,7 @@ func (p *Plugin) buildSubscribeWiring(l *log.Logger, roomID, userID string) (*lk
 			RoomID:             roomID,
 			UserID:             userID,
 			Logger:             l,
+			Receiver:           &p.tuning.Receiver,
 			SendPLI: func() {
 				rp.WritePLI(ssrc)
 				l.Infof("[rtcp] sent PLI ssrc=%d", ssrc)
@@ -541,12 +547,13 @@ func (p *Plugin) connectBothRoom(ctx context.Context, l *log.Logger, roomID, use
 	svc := ivf.ResolveSVC(p.cameras.Paths(), p.svcConfig.Mode, p.svcConfig.SpatialLayers, p.svcConfig.TemporalLayers, ivf.DefaultSVCTargetBitrateBps)
 	var getTargetBitrate func() int
 	if svc.Enabled {
-		interceptors, getBitrate, err := lkinternal.SenderInterceptors(svc.Config.TargetBitrateBps, gcc.MaxBitrateFor(svc.Config.TargetBitrateBps), padding)
+		start, _, maximum := p.tuning.BandwidthEstimation.Bounds(svc.Config.TargetBitrateBps)
+		interceptors, getBitrate, err := lkinternal.SenderInterceptors(p.tuning, start, maximum, padding)
 		if err != nil {
 			return nil, nil, fmt.Errorf("%w: build interceptors: %v", rtcbench.ErrCannotJoinRoom, err)
 		}
 		getTargetBitrate = getBitrate
-		if svc.Config.NumSpatialLayers == 3 && svc.Config.NumTemporalLayers == 3 {
+		if p.tuning.Layers.DependencyDescriptor && svc.Config.NumSpatialLayers == 3 && svc.Config.NumTemporalLayers == 3 {
 			// Above the estimator, so its padding copies carry the descriptor too. Offered only
 			// with it: LiveKit drops packets without one once a publisher negotiates it.
 			interceptors = append(interceptors, vp9.DependencyDescriptorFactory{Widths: svc.Config.Widths, Heights: svc.Config.Heights})

@@ -9,10 +9,11 @@ import (
 	"github.com/rtcbench/rtcbench/pkg/gcc"
 	"github.com/rtcbench/rtcbench/pkg/log"
 	"github.com/rtcbench/rtcbench/pkg/pionutil"
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 )
 
-func newAPI(clientIP string, impairment *pionutil.ImpairmentBinding, extra ...pionutil.Option) (*webrtc.API, error) {
-	opts := append([]pionutil.Option{}, extra...)
+func newAPI(t *tuning.WebRTC, clientIP string, impairment *pionutil.ImpairmentBinding, extra ...pionutil.Option) (*webrtc.API, error) {
+	opts := append([]pionutil.Option{pionutil.WithTuning(t)}, extra...)
 	if impairment != nil {
 		opts = append(opts, pionutil.WithImpairment(impairment))
 	}
@@ -20,10 +21,10 @@ func newAPI(clientIP string, impairment *pionutil.ImpairmentBinding, extra ...pi
 }
 
 // StartSimplePublisher creates a sendonly PeerConnection without SVC or GCC.
-func StartSimplePublisher(l *log.Logger, clientIP string, impairment *pionutil.ImpairmentBinding, keyframeRequested *atomic.Bool) (
+func StartSimplePublisher(l *log.Logger, t *tuning.WebRTC, clientIP string, impairment *pionutil.ImpairmentBinding, keyframeRequested *atomic.Bool) (
 	*webrtc.PeerConnection, *webrtc.TrackLocalStaticSample, string, error,
 ) {
-	api, err := newAPI(clientIP, impairment, pionutil.WithKeyframeRequested(keyframeRequested))
+	api, err := newAPI(t, clientIP, impairment, pionutil.WithKeyframeRequested(keyframeRequested))
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -61,18 +62,20 @@ func StartSimplePublisher(l *log.Logger, clientIP string, impairment *pionutil.I
 // the current bandwidth estimate, and the offer SDP.
 func StartPionPublisher(
 	l *log.Logger,
+	t *tuning.WebRTC,
 	clientIP string,
-	initialBitrateBps int,
+	contentBitrateBps int,
 	impairment *pionutil.ImpairmentBinding,
 	keyframeRequested *atomic.Bool,
 	padding *gcc.Padding,
 ) (*webrtc.PeerConnection, *webrtc.TrackLocalStaticRTP, func() int, string, error) {
-	factories, getBitrate, err := gcc.SenderFactories(initialBitrateBps, gcc.MaxBitrateFor(initialBitrateBps), padding)
+	start, _, maximum := tuning.OrDefault(t).BandwidthEstimation.Bounds(contentBitrateBps)
+	factories, getBitrate, err := gcc.SenderFactories(t, start, maximum, padding)
 	if err != nil {
 		return nil, nil, nil, "", fmt.Errorf("build interceptors: %w", err)
 	}
 
-	api, err := newAPI(clientIP, impairment,
+	api, err := newAPI(t, clientIP, impairment,
 		pionutil.WithInterceptors(factories),
 		pionutil.WithKeyframeRequested(keyframeRequested),
 	)
@@ -109,8 +112,8 @@ func StartPionPublisher(
 	return pc, track, getBitrate, pc.LocalDescription().SDP, nil
 }
 
-func NewSubscriber(l *log.Logger, clientIP string, impairment *pionutil.ImpairmentBinding) (*webrtc.PeerConnection, error) {
-	api, err := newAPI(clientIP, impairment)
+func NewSubscriber(l *log.Logger, t *tuning.WebRTC, clientIP string, impairment *pionutil.ImpairmentBinding) (*webrtc.PeerConnection, error) {
+	api, err := newAPI(t, clientIP, impairment)
 	if err != nil {
 		return nil, err
 	}

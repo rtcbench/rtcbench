@@ -16,6 +16,8 @@ import (
 	"github.com/pion/webrtc/v4"
 	"github.com/rtcbench/rtcbench/pkg/log"
 	"github.com/rtcbench/rtcbench/pkg/vp9"
+
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 )
 
 // writeLadderIVF writes pictures at 30 fps with a key picture every keyEvery pictures.
@@ -116,7 +118,7 @@ func TestOvershootUsesRecordingSharesForEachTemporalLayout(t *testing.T) {
 	l, _ := testLadder(t, 64, 32)
 	for n, layouts := range l.encodings[0].shares {
 		shares := layouts[0]
-		var o overshoot
+		o := newOvershoot(tuning.Default().Encoder)
 		o.configure(shares)
 		for i := range 100 {
 			tid := TemporalLayerID(i, n+1)
@@ -211,7 +213,7 @@ func runLadder(t *testing.T, ladder *Ladder, recording string, initial int, drop
 	var rate atomic.Int64
 	rate.Store(int64(initial))
 	cfg := SVCConfig{NumSpatialLayers: 3, NumTemporalLayers: 3, TargetBitrateBps: 2_832_000, LayerBitratesBps: []int{192_000, 720_000, 1_920_000},
-		Widths: []uint16{480, 960, 1920}, Heights: []uint16{270, 540, 1080}, BurstInterval: -1, Ladder: ladder}
+		Widths: []uint16{480, 960, 1920}, Heights: []uint16{270, 540, 1080}, Tuning: tuned(func(t *tuning.WebRTC) { t.Pacing.BurstInterval = 0 }), Ladder: ladder}
 	go SVCLoopIntoTrackUntil(ctx, log.NewRegistry(nil, nil).NewLogger("ivf", ""), track, source, cfg, func() int { return int(rate.Load()) })
 	time.Sleep(drop)
 	rate.Store(int64(target))
@@ -291,13 +293,13 @@ func TestLadderTurnsLayersOnAtTheirStartRate(t *testing.T) {
 
 func TestEncoderTargetIsChromiums(t *testing.T) {
 	// 1 Mbps is 100 packets of 1258 bytes a second, each 58 bytes of overhead.
-	if got, want := encoderTarget(1_000_000, 0), 1_000_000-100*58*8; got != want {
+	if got, want := encoderTarget(1_000_000, 0, tuning.Default().Encoder), 1_000_000-100*58*8; got != want {
 		t.Fatalf("encoderTarget=%d want %d", got, want)
 	}
-	if got, want := encoderTarget(1_000_000, .1), int(float64(1_000_000-100*58*8)*.9); got != want {
+	if got, want := encoderTarget(1_000_000, .1, tuning.Default().Encoder), int(float64(1_000_000-100*58*8)*.9); got != want {
 		t.Fatalf("with 10%% retransmissions: %d want %d", got, want)
 	}
-	if got, want := encoderTarget(1_000_000, .8), (1_000_000-100*58*8)/2; got != want {
+	if got, want := encoderTarget(1_000_000, .8, tuning.Default().Encoder), (1_000_000-100*58*8)/2; got != want {
 		t.Fatalf("retransmission share is capped at half: %d want %d", got, want)
 	}
 }
@@ -316,7 +318,7 @@ func TestOvershootFollowsEncoderBitrateAdjuster(t *testing.T) {
 		return start.Add(time.Duration(from+pictures-1) * 40 * time.Millisecond)
 	}
 	same := func(int) float64 { return 1 }
-	var o overshoot
+	o := newOvershoot(tuning.Default().Encoder)
 	run(&o, 0, 29, same)
 	if f := o.factor(2); f != 1.2 {
 		t.Fatalf("factor %v before 30 pictures of the layout", f)
@@ -341,12 +343,12 @@ func TestOvershootFollowsEncoderBitrateAdjuster(t *testing.T) {
 	if f := o.factor(2); base != 1 || math.Abs(f-want) > 1e-9 {
 		t.Fatalf("after a key picture: factor %v want %v (%d overshooting)", f, want, base)
 	}
-	var steady overshoot
+	steady := newOvershoot(tuning.Default().Encoder)
 	run(&steady, 0, 100, func(int) float64 { return 1.5 })
 	if f := steady.factor(2); math.Abs(f-1.5) > 1e-9 {
 		t.Fatalf("output at 1.5x: factor %v", f)
 	}
-	var high overshoot
+	high := newOvershoot(tuning.Default().Encoder)
 	run(&high, 0, 100, func(int) float64 { return 3 })
 	if f := high.factor(2); f != 2 {
 		t.Fatalf("output at 3x: factor %v want the 2x limit", f)

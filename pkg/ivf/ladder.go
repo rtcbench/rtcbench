@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 	"github.com/rtcbench/rtcbench/pkg/vp9"
 )
 
@@ -316,6 +317,13 @@ type overshoot struct {
 	layers, sinceLayout int
 	temporal            [3]overshootDetector
 	shares              temporalShares
+	window              time.Duration
+	layoutFrames        int
+	layoutFactor        float64
+}
+
+func newOvershoot(t tuning.Encoder) overshoot {
+	return overshoot{window: t.OvershootWindow, layoutFrames: t.LayoutChangeFrames, layoutFactor: t.LayoutChangeFactor}
 }
 
 type temporalShares struct {
@@ -324,7 +332,7 @@ type temporalShares struct {
 
 func (o *overshoot) configure(shares temporalShares) {
 	if o.shares != shares {
-		*o = overshoot{shares: shares}
+		*o = overshoot{shares: shares, window: o.window, layoutFrames: o.layoutFrames, layoutFactor: o.layoutFactor}
 	}
 }
 
@@ -351,7 +359,7 @@ func (o *overshoot) add(now time.Time, layers int, tid uint8, bytes int, adjuste
 			d.backlog = max(0, d.backlog-d.target*now.Sub(d.last).Seconds())
 		}
 		d.last, d.target = now, adjusted*o.shares.rate[i]
-		for len(d.factors) > 0 && now.Sub(d.factors[0].at) > 3*time.Second {
+		for len(d.factors) > 0 && now.Sub(d.factors[0].at) > o.window {
 			d.sum -= d.factors[0].factor
 			d.factors = d.factors[1:]
 		}
@@ -380,8 +388,8 @@ func (o *overshoot) add(now time.Time, layers int, tid uint8, bytes int, adjuste
 }
 
 func (o *overshoot) factor(layers int) float64 {
-	if layers != o.layers || o.sinceLayout < 30 {
-		return 1.2
+	if layers != o.layers || o.sinceLayout < o.layoutFrames {
+		return o.layoutFactor
 	}
 	u := 0.0
 	for i, d := range o.temporal {
@@ -389,24 +397,21 @@ func (o *overshoot) factor(layers int) float64 {
 			continue
 		}
 		if len(d.factors) == 0 {
-			return 1.2
+			return o.layoutFactor
 		}
 		u += o.shares.rate[i] * d.sum / float64(len(d.factors))
 	}
 	return min(max(u, 1), 2)
 }
 
-// packetOverheadBytes is a 12-byte RTP header, 8 bytes of transport-wide sequence number
-// extension, a 10-byte SRTP tag and 28 bytes of IPv4/UDP.
-const packetOverheadBytes = 12 + 8 + 10 + 28
-
 // encoderTarget is Chromium's encoder target (rtp_video_sender.cc OnBitrateUpdated): the
 // network target less per-packet overhead at the target's packet rate, then less the share
 // of sent bytes that were retransmissions (FecControllerDefault, at most half).
-func encoderTarget(target int, retransmissionShare float64) int {
-	packets := math.Ceil(float64(target) / 8 / (svcMTU + packetOverheadBytes))
-	payload := float64(target) - packets*packetOverheadBytes*8
-	return max(0, int(payload*(1-min(retransmissionShare, .5))))
+func encoderTarget(target int, retransmissionShare float64, t tuning.Encoder) int {
+	overhead := float64(t.PacketOverheadBytes)
+	packets := math.Ceil(float64(target) / 8 / (svcMTU + overhead))
+	payload := float64(target) - packets*overhead*8
+	return max(0, int(payload*(1-min(retransmissionShare, t.MaxRetransmissionShare))))
 }
 
 type sendSample struct {

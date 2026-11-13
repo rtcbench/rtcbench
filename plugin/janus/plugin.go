@@ -17,6 +17,7 @@ import (
 	"github.com/rtcbench/rtcbench/pkg/ivf"
 	"github.com/rtcbench/rtcbench/pkg/log"
 	"github.com/rtcbench/rtcbench/pkg/pionutil"
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 	"github.com/rtcbench/rtcbench/pkg/viewer"
 	"github.com/rtcbench/rtcbench/plugin/janus/deployment"
 	janus "github.com/rtcbench/rtcbench/plugin/janus/internal"
@@ -46,6 +47,7 @@ type Plugin struct {
 	pipeline           *rtcbench.StatsPipeline
 	impairmentRouter   *pionutil.ImpairmentRouter
 	observeReceiverRTT func(string, time.Duration)
+	tuning             *tuning.WebRTC
 }
 
 var Deployment = deployment.Definition
@@ -108,6 +110,7 @@ func (p *Plugin) Setup(ctx context.Context, e rtcbench.PluginEnv) error {
 	p.recordingDirectory = e.Config().Spec.Conference.Recording.Directory
 	p.statsBufferSize = e.Config().Spec.Conference.StatsBufferSize
 	p.svcConfig = e.Config().Spec.Conference.Cameras.SVC
+	p.tuning = e.Config().Spec.Tuning()
 
 	pcapDir, err := rtcbench.SetupPacketCaptureDir(e.Config().Spec.Conference.PacketCapture)
 	if err != nil {
@@ -384,6 +387,7 @@ func (p *Plugin) startSender(l *log.Logger, session *janus.Session, handleID int
 	}
 	var err error
 	svc := ivf.ResolveSVC(p.cameras.Paths(), p.svcConfig.Mode, p.svcConfig.SpatialLayers, p.svcConfig.TemporalLayers, ivf.DefaultSVCTargetBitrateBps)
+	svc.Config.Tuning = p.tuning
 	keyframeRequested := &atomic.Bool{}
 	svc.Config.KeyframeRequested = keyframeRequested
 	padding := &gcc.Padding{}
@@ -406,7 +410,7 @@ func (p *Plugin) startSender(l *log.Logger, session *janus.Session, handleID int
 	if svc.Enabled {
 		var rtpTrack *webrtc.TrackLocalStaticRTP
 		var getBitrate func() int
-		pc, rtpTrack, getBitrate, offerSDP, err = janus.StartPionPublisher(l, p.clientIP, svc.Config.TargetBitrateBps, impairment, keyframeRequested, padding)
+		pc, rtpTrack, getBitrate, offerSDP, err = janus.StartPionPublisher(l, p.tuning, p.clientIP, svc.Config.TargetBitrateBps, impairment, keyframeRequested, padding)
 		if err != nil {
 			session.Close()
 			return nil, nil, fmt.Errorf("%w: pion publisher: %v", rtcbench.ErrCannotJoinRoom, err)
@@ -419,14 +423,14 @@ func (p *Plugin) startSender(l *log.Logger, session *janus.Session, handleID int
 		}
 	} else {
 		var sampleTrack *webrtc.TrackLocalStaticSample
-		pc, sampleTrack, offerSDP, err = janus.StartSimplePublisher(l, p.clientIP, impairment, keyframeRequested)
+		pc, sampleTrack, offerSDP, err = janus.StartSimplePublisher(l, p.tuning, p.clientIP, impairment, keyframeRequested)
 		if err != nil {
 			session.Close()
 			return nil, nil, fmt.Errorf("%w: pion publisher: %v", rtcbench.ErrCannotJoinRoom, err)
 		}
 		startLoop = func() context.CancelFunc {
 			loopCtx, cancel := context.WithCancel(context.Background())
-			go ivf.LoopIntoTrackUntil(loopCtx, l, sampleTrack, p.cameras.NewSource(), keyframeRequested)
+			go ivf.LoopIntoTrackUntil(loopCtx, l, sampleTrack, p.cameras.NewSource(), keyframeRequested, p.tuning.Keyframes.MinInterval)
 			return cancel
 		}
 	}
@@ -476,7 +480,7 @@ func (p *Plugin) subscribe(l *log.Logger, session *janus.Session, pubHandleID in
 	if err != nil {
 		return nil, fmt.Errorf("%w: attach subscriber: %v", rtcbench.ErrCannotJoinRoom, err)
 	}
-	pc, err := janus.NewSubscriber(l, p.clientIP, impairment)
+	pc, err := janus.NewSubscriber(l, p.tuning, p.clientIP, impairment)
 	if err != nil {
 		return nil, err
 	}
@@ -492,6 +496,7 @@ func (p *Plugin) subscribe(l *log.Logger, session *janus.Session, pubHandleID in
 			RoomID:             fmt.Sprintf("%d", roomID),
 			UserID:             userID,
 			Logger:             l,
+			Receiver:           &p.tuning.Receiver,
 			SendPLI: func() {
 				if writeErr := pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(ssrc)}}); writeErr != nil {
 					l.Errorf("[rtcp] WritePLI: %v", writeErr)

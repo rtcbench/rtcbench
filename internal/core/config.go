@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/goccy/go-yaml"
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 	"github.com/rtcbench/rtcbench/pkg/vp9_stats"
 )
 
@@ -210,6 +212,36 @@ type SpecConfig struct {
 	PluginConfig   map[string]any
 	Logging        LoggingConfig
 	Metrics        MetricsConfig
+	WebRTC         tuning.WebRTC
+}
+
+func (c *SpecConfig) Tuning() *tuning.WebRTC {
+	if c.WebRTC == (tuning.WebRTC{}) {
+		d := tuning.Default()
+		return &d
+	}
+	return &c.WebRTC
+}
+
+type YAMLWebRTCConfig struct {
+	tuning.WebRTC
+}
+
+func (y *YAMLWebRTCConfig) UnmarshalYAML(data []byte) error {
+	y.WebRTC = tuning.Default()
+	err := yaml.UnmarshalWithOptions(data, &y.WebRTC, yaml.DisallowUnknownField())
+	var message interface{ GetMessage() string }
+	if errors.As(err, &message) {
+		text := message.GetMessage()
+		if strings.Contains(text, "time.Duration") {
+			text += "; durations need a unit, such as 40ms"
+		}
+		return fmt.Errorf("spec.webrtc: %s", text)
+	}
+	if err != nil {
+		return fmt.Errorf("spec.webrtc: %w", err)
+	}
+	return nil
 }
 
 type YAMLSpecConfig struct {
@@ -221,6 +253,7 @@ type YAMLSpecConfig struct {
 	PluginConfig   map[string]any        `yaml:"pluginConfig,omitempty"`
 	Logging        *YAMLLoggingConfig    `yaml:"logging,omitempty"`
 	Metrics        *YAMLMetricsConfig    `yaml:"metrics,omitempty"`
+	WebRTC         *YAMLWebRTCConfig     `yaml:"webrtc,omitempty"`
 }
 
 type MetricsConfig struct {
@@ -341,6 +374,11 @@ func (yc *YAMLSpecConfig) validate() error {
 	if metricsErr != nil {
 		errs = append(errs, metricsErr)
 	}
+	if yc.WebRTC != nil {
+		if err := yc.WebRTC.Validate(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -365,6 +403,10 @@ func (yc *YAMLSpecConfig) mustConvert() SpecConfig {
 		}
 	}
 	c.Logging = yc.Logging.mustConvert()
+	c.WebRTC = tuning.Default()
+	if yc.WebRTC != nil {
+		c.WebRTC = yc.WebRTC.WebRTC
+	}
 	if yc.Metrics != nil {
 		if yc.Metrics.Port != nil {
 			c.Metrics.Port = *yc.Metrics.Port

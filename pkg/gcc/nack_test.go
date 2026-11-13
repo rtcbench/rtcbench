@@ -14,7 +14,7 @@ import (
 )
 
 func TestNACKRetransmissionGetsFreshTWCCAndEstimatorHistory(t *testing.T) {
-	factories, _, err := SenderFactories(1_000_000, 2_000_000)
+	factories, _, err := SenderFactories(nil, 1_000_000, 2_000_000)
 	if err != nil {
 		t.Fatal(err)
 	}

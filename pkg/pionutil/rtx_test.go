@@ -106,7 +106,7 @@ func TestNegotiatedRTXRetriesBeyondMediaAndRepairReplayWindows(t *testing.T) {
 		t.Cleanup(func() { _ = pc.Close() })
 		return pc
 	}
-	factories, _, err := gcc.SenderFactories(1_000_000, 2_000_000)
+	factories, _, err := gcc.SenderFactories(nil, 1_000_000, 2_000_000)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -10,8 +10,6 @@ import (
 	"github.com/rtcbench/rtcbench/pkg/log"
 )
 
-const minKeyframeSendInterval = 300 * time.Millisecond
-
 // LoopIntoTrack continuously reads frames from src and writes them into
 // track, pacing by IVF timestamps. It uses wall-clock-relative timing
 // to prevent accumulated drift across frames.
@@ -21,7 +19,7 @@ func LoopIntoTrack(
 	track *webrtc.TrackLocalStaticSample,
 	src FrameSource,
 ) {
-	LoopIntoTrackUntil(context.Background(), l, track, src, nil)
+	LoopIntoTrackUntil(context.Background(), l, track, src, nil, 0)
 }
 
 func LoopIntoTrackUntil(
@@ -30,6 +28,7 @@ func LoopIntoTrackUntil(
 	track *webrtc.TrackLocalStaticSample,
 	src FrameSource,
 	keyframeRequested *atomic.Bool,
+	minKeyframeInterval time.Duration,
 ) {
 	defer src.Close()
 	nextTime := time.Now()
@@ -44,7 +43,7 @@ func LoopIntoTrackUntil(
 
 		if keyframeRequested != nil && keyframeRequested.Swap(false) {
 			now := time.Now()
-			if skipper, ok := src.(interface{ SkipToKeyframe() bool }); ok && now.Sub(lastKeyframeRequest) >= minKeyframeSendInterval {
+			if skipper, ok := src.(interface{ SkipToKeyframe() bool }); ok && now.Sub(lastKeyframeRequest) >= minKeyframeInterval {
 				lastKeyframeRequest = now
 				skipper.SkipToKeyframe()
 			}

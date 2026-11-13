@@ -13,6 +13,7 @@ import (
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/sdp/v3"
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 )
 
 const (
@@ -77,16 +78,39 @@ type BandwidthEstimator struct {
 	padding                    *Padding
 	repaired                   int
 	mediaBytes, repairBytes    int64
+	cfg                        tuning.WebRTC
+	minimum                    float64
+	windowUS                   int64
 }
 
 type paddingKey struct{}
 
 func NewBandwidthEstimator(initial, maximum int) (*BandwidthEstimator, error) {
-	if maximum < MinBitrateBps || initial <= 0 {
+	return NewTunedBandwidthEstimator(nil, initial, maximum)
+}
+
+func NewTunedBandwidthEstimator(t *tuning.WebRTC, initial, maximum int) (*BandwidthEstimator, error) {
+	cfg := *tuning.OrDefault(t)
+	minimum := cfg.BandwidthEstimation.MinBitrateKbps * 1000
+	if maximum < minimum || initial <= 0 {
 		return nil, errors.New("invalid bandwidth estimator bounds")
 	}
 	now := time.Now()
-	return &BandwidthEstimator{now: time.Now, epoch: now, target: float64(max(MinBitrateBps, min(initial, maximum))), maximum: float64(maximum), history: make(map[uint16]sentPacket), done: make(chan struct{}), repairGate: make(chan struct{}, 1), delayEstimator: newDelayEstimator(), state: "hold", rtt: 200 * time.Millisecond}, nil
+	return &BandwidthEstimator{
+		now:            time.Now,
+		epoch:          now,
+		target:         float64(max(minimum, min(initial, maximum))),
+		maximum:        float64(maximum),
+		history:        make(map[uint16]sentPacket),
+		done:           make(chan struct{}),
+		repairGate:     make(chan struct{}, 1),
+		delayEstimator: newDelayEstimator(cfg.BandwidthEstimation),
+		state:          "hold",
+		rtt:            cfg.BandwidthEstimation.InitialRTT,
+		cfg:            cfg,
+		minimum:        float64(minimum),
+		windowUS:       cfg.BandwidthEstimation.ThroughputWindow.Microseconds(),
+	}, nil
 }
 
 func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer interceptor.RTPWriter) interceptor.RTPWriter {
@@ -137,7 +161,7 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 		repair := !padding && (rtx || (header.SSRC == info.SSRC && knownOriginal))
 		if repair {
 			if knownOriginal {
-				if original.pending || (!original.lastRepair.IsZero() && e.now().Sub(original.lastRepair) < e.rtt+5*time.Millisecond) {
+				if original.pending || (!original.lastRepair.IsZero() && e.now().Sub(original.lastRepair) < e.rtt+e.cfg.Retransmission.ResendRTTMargin) {
 					e.mu.Unlock()
 					return header.MarshalSize() + len(payload), nil
 				}
@@ -169,15 +193,15 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 		for {
 			now = e.now()
 			// Chromium defaults to 1.1 pacing for video with send-side TWCC.
-			rate := 1.1 * max(e.target, MinBitrateBps)
+			rate := e.cfg.Pacing.Factor * max(e.target, e.minimum)
 			if !e.paceTime.IsZero() {
 				e.paceDebt = max(0, e.paceDebt-now.Sub(e.paceTime).Seconds()*rate/8)
 			}
 			e.paceTime = now
 			wait := time.Duration(e.paceDebt * 8 * float64(time.Second) / rate)
-			burst := min(40*time.Millisecond, time.Duration(63000*8*float64(time.Second)/rate))
+			burst := min(e.cfg.Pacing.BurstInterval, time.Duration(float64(e.cfg.Pacing.MaxBurstBytes)*8*float64(time.Second)/rate))
 			if !repair || wait <= burst {
-				e.paceDebt = min(e.paceDebt+float64(size), .5*rate/8)
+				e.paceDebt = min(e.paceDebt+float64(size), e.cfg.Pacing.MaxDebt.Seconds()*rate/8)
 				break
 			}
 			e.mu.Unlock()
@@ -236,7 +260,7 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 		if extID != 0 {
 			at := e.now().Sub(e.epoch).Microseconds()
 			e.sent = append(e.sent, ratePoint{at, size})
-			e.sent, e.sentRate = windowRate(e.sent, at)
+			e.sent, e.sentRate = windowRate(e.sent, at, e.windowUS)
 		}
 		if repair {
 			e.repaired += size
@@ -260,7 +284,7 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 				e.mu.Unlock()
 				return 0
 			}
-			packets := paddingPackets(large, info.SSRCRetransmission, info.PayloadTypeRetransmission, bytes)
+			packets := paddingPackets(large, info.SSRCRetransmission, info.PayloadTypeRetransmission, bytes, e.cfg.Padding)
 			e.mu.Unlock()
 			sent := 0
 			for _, p := range packets {
@@ -283,10 +307,11 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 // paddingPackets follows Chromium's RTPSender::GeneratePadding for video with RTX: copies of the most
 // recent large media packet while at least 50 bytes are wanted and the overshoot stays within 3x,
 // then full 224-byte padding-only packets (rtp_sender.cc kMaxPaddingLength)
-func paddingPackets(large *rtp.Packet, ssrc uint32, payloadType uint8, target int) []*rtp.Packet {
+func paddingPackets(large *rtp.Packet, ssrc uint32, payloadType uint8, target int, t tuning.Padding) []*rtp.Packet {
 	var packets []*rtp.Packet
 	left := target
-	for left >= 50 && len(large.Payload)+2 <= 2*target+left {
+	overshoot := int((t.MaxPaddingSizeFactor-1)*float64(target) + .5)
+	for left >= t.MinPayloadPaddingBytes && len(large.Payload)+2 <= overshoot+left {
 		header := large.Header.Clone()
 		header.SSRC, header.PayloadType = ssrc, payloadType
 		payload := make([]byte, 2+len(large.Payload))
@@ -298,9 +323,9 @@ func paddingPackets(large *rtp.Packet, ssrc uint32, payloadType uint8, target in
 	for left > 0 {
 		header := large.Header.Clone()
 		header.SSRC, header.PayloadType, header.Marker = ssrc, payloadType, false
-		header.Padding, header.PaddingSize = true, 224
+		header.Padding, header.PaddingSize = true, byte(t.PaddingPacketBytes)
 		packets = append(packets, &rtp.Packet{Header: header})
-		left -= min(left, 224)
+		left -= min(left, t.PaddingPacketBytes)
 	}
 	return packets
 }
@@ -360,7 +385,7 @@ func (e *BandwidthEstimator) WriteRTCP(packets []rtcp.Packet, _ interceptor.Attr
 	}
 	now := e.now()
 	for seq, packet := range e.history {
-		if now.Sub(packet.sent) > 10*time.Second {
+		if now.Sub(packet.sent) > e.cfg.BandwidthEstimation.FeedbackHistory {
 			delete(e.history, seq)
 		}
 	}
@@ -395,7 +420,7 @@ func (e *BandwidthEstimator) WriteRTCP(packets []rtcp.Packet, _ interceptor.Attr
 		}
 	}
 	e.update(now)
-	e.target = min(max(e.target, MinBitrateBps), e.maximum)
+	e.target = min(max(e.target, e.minimum), e.maximum)
 	if e.rembLimit > 0 {
 		e.target = min(e.target, e.rembLimit)
 	}
@@ -492,9 +517,9 @@ func (e *BandwidthEstimator) feedback(now time.Time, fb *rtcp.TransportLayerCC) 
 	return nil
 }
 
-func windowRate(points []ratePoint, now int64) ([]ratePoint, float64) {
+func windowRate(points []ratePoint, now, window int64) ([]ratePoint, float64) {
 	first := 0
-	for first < len(points) && points[first].at < now-500_000 {
+	for first < len(points) && points[first].at < now-window {
 		first++
 	}
 	points = points[first:]
@@ -515,28 +540,30 @@ func windowRate(points []ratePoint, now int64) ([]ratePoint, float64) {
 func (e *BandwidthEstimator) update(now time.Time) {
 	if len(e.received) > 0 {
 		sort.Slice(e.received, func(i, j int) bool { return e.received[i].at < e.received[j].at })
-		e.received, e.throughput = windowRate(e.received, e.received[len(e.received)-1].at)
+		e.received, e.throughput = windowRate(e.received, e.received[len(e.received)-1].at, e.windowUS)
 	}
-	e.sent, e.sentRate = windowRate(e.sent, now.Sub(e.epoch).Microseconds())
+	e.sent, e.sentRate = windowRate(e.sent, now.Sub(e.epoch).Microseconds(), e.windowUS)
 	freshLoss := false
-	if !e.lossStart.IsZero() && now.Sub(e.lossStart) >= 500*time.Millisecond {
+	be := &e.cfg.BandwidthEstimation
+	lossThreshold := be.Loss.DecreaseThresholdPercent / 100
+	if !e.lossStart.IsZero() && now.Sub(e.lossStart) >= be.Loss.Window {
 		e.loss = float64(e.lossTotal-e.lossReceived) / float64(max(e.lossTotal, 1))
 		e.lossTotal, e.lossReceived = 0, 0
 		e.lossWindow++
 		e.lossStart = now
 		freshLoss = true
 	}
-	if e.usage != "normal" || e.loss > .1 || e.sentRate < .7*e.target {
+	if e.usage != "normal" || e.loss > lossThreshold || e.sentRate < be.AIMD.ApplicationLimitedRatio*e.target {
 		e.normalSince = time.Time{}
 	}
 
-	if freshLoss && e.loss > .1 {
-		e.target *= 1 - .5*e.loss
-		if !e.lastAck.IsZero() && now.Sub(e.lastAck) <= 500*time.Millisecond {
+	if freshLoss && e.loss > lossThreshold {
+		e.target *= 1 - be.Loss.DecreaseFactor*e.loss
+		if !e.lastAck.IsZero() && now.Sub(e.lastAck) <= be.ThroughputWindow {
 			e.target = max(e.target, e.throughput)
 		}
 		e.state, e.lastDecrease, e.lastControl = "decrease", now, now
-		e.target = min(max(e.target, MinBitrateBps), e.maximum)
+		e.target = min(max(e.target, e.minimum), e.maximum)
 		return
 	}
 	if e.lastControl.IsZero() {
@@ -547,33 +574,35 @@ func (e *BandwidthEstimator) update(now time.Time) {
 		return
 	}
 	e.lastControl = now
-	if e.throughput > 0 && e.usage == "overuse" && (e.lastDecrease.IsZero() || now.Sub(e.lastDecrease) >= max(200*time.Millisecond, e.rtt)) {
-		e.target = min(e.target, .85*e.throughput)
+	a := &be.AIMD
+	if e.throughput > 0 && e.usage == "overuse" && (e.lastDecrease.IsZero() || now.Sub(e.lastDecrease) >= max(a.MinDecreaseInterval, e.rtt)) {
+		e.target = min(e.target, a.Beta*e.throughput)
 		e.capacity = e.throughput
 		e.state, e.lastDecrease = "decrease", now
 
-	} else if e.usage == "normal" && e.sentRate >= .7*e.target {
+	} else if e.usage == "normal" && e.sentRate >= a.ApplicationLimitedRatio*e.target {
 		if e.normalSince.IsZero() {
 			e.normalSince = now
 		}
 		// Chromium 149 skips the classic 2%/10% loss branch once LossBasedBweV2 is ready
 		// (send_side_bandwidth_estimation.cc), so moderate loss does not hold the delay-based increase.
 		// Sustained normal delivery also lets us probe beyond a stale capacity estimate
-		if e.capacity > 0 && (e.throughput > e.capacity+3000*math.Sqrt(.4*e.capacity/1000) || now.Sub(e.normalSince) >= 5*time.Second) {
+		stale := a.StaleCapacityAfter > 0 && now.Sub(e.normalSince) >= a.StaleCapacityAfter
+		if e.capacity > 0 && (e.throughput > e.capacity+a.CapacityDeviations*1000*math.Sqrt(a.CapacityMinDeviation*e.capacity/1000) || stale) {
 			e.capacity = 0
 		}
-		growth := max(e.target*(math.Pow(1.08, delta)-1), 1000)
-		if e.capacity > 0 && e.target > .8*e.capacity {
-			bitsPerFrame := e.target / 30
-			packetBits := bitsPerFrame / math.Ceil(bitsPerFrame/9600)
-			growth = max(4000, packetBits/(2*(e.rtt.Seconds()+.1))) * delta
+		growth := max(e.target*(math.Pow(a.IncreasePerSecond, delta)-1), a.MinIncreaseKbps*1000)
+		if e.capacity > 0 && e.target > a.NearCapacityRatio*e.capacity {
+			bitsPerFrame := e.target / a.NearCapacityFrameRate
+			packetBits := bitsPerFrame / math.Ceil(bitsPerFrame/float64(a.NearCapacityPacketBytes*8))
+			growth = max(a.MinNearCapacityIncreaseKbps*1000, packetBits/(2*(e.rtt.Seconds()+a.ResponseTimeOffset.Seconds()))) * delta
 		}
-		e.target = max(e.target, min(e.target+growth, 1.5*e.throughput+10_000))
+		e.target = max(e.target, min(e.target+growth, a.ThroughputLimitFactor*e.throughput+a.ThroughputLimitOffsetKbps*1000))
 		e.state = "increase"
 	} else {
 		e.state = "hold"
 	}
-	e.target = min(max(e.target, MinBitrateBps), e.maximum)
+	e.target = min(max(e.target, e.minimum), e.maximum)
 }
 
 func (e *BandwidthEstimator) GetTargetBitrate() int {

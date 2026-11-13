@@ -82,7 +82,7 @@ func TestControlLoopCapSchedule(t *testing.T) {
 	}
 	defer router.Stop()
 	profile := &pionutil.ImpairmentProfile{Name: "control", BandwidthBps: 10_000_000, BaseLatency: 20 * time.Millisecond, Seed: 7}
-	factories, _, err := gcc.SenderFactories(initial, gcc.MaxBitrateFor(initial))
+	factories, _, err := gcc.SenderFactories(nil, initial, gcc.MaxBitrateFor(initial))
 	if err != nil {
 		t.Fatal(err)
 	}

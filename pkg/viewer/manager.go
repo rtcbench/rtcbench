@@ -6,10 +6,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pion/webrtc/v4"
 	"github.com/rtcbench/rtcbench/pkg/log"
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 	"github.com/rtcbench/rtcbench/pkg/vp9"
 	"github.com/rtcbench/rtcbench/pkg/vp9_stats"
-	"github.com/pion/webrtc/v4"
 )
 
 // TrackHandlerOpts configures HandleTrack. Each plugin provides these values
@@ -24,6 +25,7 @@ type TrackHandlerOpts struct {
 	UserID             string
 	Logger             *log.Logger
 	SendPLI            func() // plugin-specific PLI sender
+	Receiver           *tuning.Receiver
 
 	SampleInterval time.Duration
 }
@@ -58,6 +60,7 @@ func (m *Manager) HandleTrack(
 		StatsBufferSize:   opts.StatsBufferSize,
 		PacketCaptureDir:  opts.PacketCaptureDir,
 		SampleInterval:    sampleInterval,
+		Receiver:          opts.Receiver,
 	}
 
 	var seg *vp9.IvfSegmenter

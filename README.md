@@ -20,6 +20,7 @@ make
 
 - YAML-first configs live in [`config-examples/`](config-examples), including [`config-examples/churn.yml`](config-examples/churn.yml) for the built-in churn scenario.
 - Code-first programmable usage lives in [`examples/`](examples), including [`examples/custom-scenario/main.go`](examples/custom-scenario/main.go).
+- [`docs/webrtc-tuning.md`](docs/webrtc-tuning.md) lists the `spec.webrtc` keys that tune the participants' bandwidth estimation, pacing, padding, key frames and receiver timers, with their Chromium defaults.
 
 ### Contribution
 

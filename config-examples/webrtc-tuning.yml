@@ -1,0 +1,133 @@
+apiVersion: rtcbench/v1
+kind: VideoCallStressTest
+metadata:
+  name: webrtc-tuning
+spec:
+  plugin: $env:PLUGIN_ID
+  scenario: default
+  conference:
+    name: room-1234
+    usersPerRoom: 6
+    totalRooms: 1
+    cameras:
+      perRoom: 1
+      fileType: ivf
+      videoCodec: vp9
+      directory: '~/vp9_ivf_videos'
+    joinPolicy:
+      concurrency: 6
+      alwaysRetryFailedJoins: true
+      joinStartSpacing: 2s
+  network:
+    serverIP: $env:SERVER_IP
+  pluginConfig:
+    jitsi:
+      _boshURL: 'https://{{spec.network.serverIP}}/http-bind'
+      _domain: '{{spec.network.serverIP}}'
+    janus:
+      _serverRoot: 'https://{{spec.network.serverIP}}/janus'
+      allowInsecureHttps: true
+    livekit:
+      _wsURL: 'ws://{{spec.network.serverIP}}:7880'
+      apiKey: devkey
+      apiSecret: secret-secret-secret-secret-secret
+    mediasoup:
+      _serverURL: 'wss://{{spec.network.serverIP}}:4443'
+  logging:
+    console: true
+    directory: '/var/log/rtcbench'
+  webrtc:
+    bandwidthEstimation:
+      startBitrateKbps: 0
+      minBitrateKbps: 100
+      maxBitrateKbps: 0
+      initialRTT: 200ms
+      feedbackHistory: 10s
+      throughputWindow: 500ms
+      interArrival:
+        sendTimeGroupLength: 5ms
+        burstDeltaThreshold: 5ms
+        maxBurstDuration: 100ms
+        arrivalTimeOffsetThreshold: 3s
+      trendline:
+        windowSize: 20
+        smoothingCoefficient: 0.9
+        thresholdGain: 4.0
+        minNumDeltas: 60
+        overusingTimeThreshold: 10ms
+        initialThresholdMs: 12.5
+        thresholdUpGain: 0.0087
+        thresholdDownGain: 0.039
+        maxAdaptOffsetMs: 15.0
+        minThresholdMs: 6.0
+        maxThresholdMs: 600.0
+      aimd:
+        increasePerSecond: 1.08
+        minIncreaseKbps: 1.0
+        nearCapacityRatio: 0.8
+        nearCapacityPacketBytes: 1200
+        nearCapacityFrameRate: 30.0
+        responseTimeOffset: 100ms
+        minNearCapacityIncreaseKbps: 4.0
+        throughputLimitFactor: 1.5
+        throughputLimitOffsetKbps: 10.0
+        beta: 0.85
+        minDecreaseInterval: 200ms
+        capacityDeviations: 3.0
+        capacityMinDeviation: 0.4
+        staleCapacityAfter: 5s
+        applicationLimitedRatio: 0.7
+      loss:
+        window: 500ms
+        decreaseThresholdPercent: 10.0
+        decreaseFactor: 0.5
+    pacing:
+      factor: 1.1
+      burstInterval: 40ms
+      maxBurstBytes: 63000
+      maxDebt: 500ms
+      maxQueueTime: 2s
+    retransmission:
+      maxNacksPerPacket: 10
+      resendRTTMargin: 5ms
+    padding:
+      enabled: true
+      padUpToFactor: 1.2
+      minPayloadPaddingBytes: 50
+      maxPaddingSizeFactor: 3.0
+      paddingPacketBytes: 224
+    keyframes:
+      minInterval: 300ms
+    layers:
+      hysteresis: 1.2
+      spatialRateScaling: 0.55
+      dependencyDescriptor: true
+    encoder:
+      packetOverheadBytes: 58
+      maxRetransmissionShare: 0.5
+      overshootWindow: 3s
+      layoutChangeFrames: 30
+      layoutChangeFactor: 1.2
+      frameDropper:
+        initialBuffer: 500ms
+        optimalBuffer: 600ms
+        maxBuffer: 1s
+        dropThresholdPercent: 30.0
+      qualityScaler:
+        lowQP: 149
+        highQP: 205
+        checkPeriod: 2s
+        slowerCheckFactor: 2.5
+        minFrames: 60
+        dropPercent: 60
+        fastAlpha: 0.9995
+        slowAlpha: 0.9999
+    receiver:
+      keyframeRequest:
+        startupWait: 200ms
+        stallWait: 3s
+        retryInterval: 200ms
+        inactivityTimeout: 5s
+      reorderHold: 200ms
+      maxPendingPictures: 32
+      timerInterval: 200ms

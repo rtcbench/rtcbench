@@ -11,6 +11,7 @@ import (
 	ivfpkg "github.com/rtcbench/rtcbench/pkg/ivf"
 	"github.com/rtcbench/rtcbench/pkg/log"
 	"github.com/rtcbench/rtcbench/pkg/pionutil"
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 )
 
 type Client struct {
@@ -26,6 +27,7 @@ type Client struct {
 	enableRecording    bool
 	recordingDirectory string
 	impairmentRouter   *pionutil.ImpairmentRouter
+	tuning             *tuning.WebRTC
 }
 
 type Session struct {
@@ -130,6 +132,7 @@ func NewClient(e rtcbench.PluginEnv) (*Client, error) {
 		packetCaptureDir: pcapDir,
 		svcConfig:        cfg.Spec.Conference.Cameras.SVC,
 		impairmentRouter: e.ImpairmentRouter(),
+		tuning:           cfg.Spec.Tuning(),
 	}, nil
 }
 

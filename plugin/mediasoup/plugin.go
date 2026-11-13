@@ -16,6 +16,7 @@ import (
 	"github.com/rtcbench/rtcbench/pkg/ivf"
 	"github.com/rtcbench/rtcbench/pkg/log"
 	"github.com/rtcbench/rtcbench/pkg/pionutil"
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 	"github.com/rtcbench/rtcbench/pkg/viewer"
 	"github.com/rtcbench/rtcbench/plugin/mediasoup/deployment"
 	ms "github.com/rtcbench/rtcbench/plugin/mediasoup/internal"
@@ -42,6 +43,7 @@ type Plugin struct {
 	pipeline           *rtcbench.StatsPipeline
 	impairmentRouter   *pionutil.ImpairmentRouter
 	observeReceiverRTT func(string, time.Duration)
+	tuning             *tuning.WebRTC
 
 	routerCaps ms.RtpCapabilities
 	vp9PT      uint8 // VP9 payload type from router capabilities
@@ -64,6 +66,7 @@ func (p *Plugin) Setup(ctx context.Context, e rtcbench.PluginEnv) error {
 	p.recordingDirectory = e.Config().Spec.Conference.Recording.Directory
 	p.statsBufferSize = e.Config().Spec.Conference.StatsBufferSize
 	p.svcConfig = e.Config().Spec.Conference.Cameras.SVC
+	p.tuning = e.Config().Spec.Tuning()
 
 	pcapDir, err := rtcbench.SetupPacketCaptureDir(e.Config().Spec.Conference.PacketCapture)
 	if err != nil {
@@ -382,6 +385,7 @@ func (p *Plugin) joinSender(ctx context.Context, l *log.Logger, roomID, userID s
 
 	// 5. Create pion PeerConnection with VP9 send track.
 	svc := ivf.ResolveSVC(p.cameras.Paths(), p.svcConfig.Mode, p.svcConfig.SpatialLayers, p.svcConfig.TemporalLayers, ivf.DefaultSVCTargetBitrateBps)
+	svc.Config.Tuning = p.tuning
 	keyframeRequested := &atomic.Bool{}
 	svc.Config.KeyframeRequested = keyframeRequested
 	padding := &gcc.Padding{}
@@ -404,7 +408,7 @@ func (p *Plugin) joinSender(ctx context.Context, l *log.Logger, roomID, userID s
 	if svc.Enabled {
 		var rtpTrack *webrtc.TrackLocalStaticRTP
 		var getBitrate func() int
-		pc, rtpTrack, getBitrate, offerSDP, err = ms.StartSendPC(l, p.clientIP, p.vp9PT, svc.Config.TargetBitrateBps, impairment, keyframeRequested, padding)
+		pc, rtpTrack, getBitrate, offerSDP, err = ms.StartSendPC(l, p.tuning, p.clientIP, p.vp9PT, svc.Config.TargetBitrateBps, impairment, keyframeRequested, padding)
 		if err != nil {
 			protoo.Close()
 			return nil, nil, nil, fmt.Errorf("%w: pion send: %v", rtcbench.ErrCannotJoinRoom, err)
@@ -417,14 +421,14 @@ func (p *Plugin) joinSender(ctx context.Context, l *log.Logger, roomID, userID s
 		}
 	} else {
 		var sampleTrack *webrtc.TrackLocalStaticSample
-		pc, sampleTrack, offerSDP, err = ms.StartSendPCSimple(l, p.clientIP, p.vp9PT, impairment, keyframeRequested)
+		pc, sampleTrack, offerSDP, err = ms.StartSendPCSimple(l, p.tuning, p.clientIP, p.vp9PT, impairment, keyframeRequested)
 		if err != nil {
 			protoo.Close()
 			return nil, nil, nil, fmt.Errorf("%w: pion send: %v", rtcbench.ErrCannotJoinRoom, err)
 		}
 		startLoop = func() context.CancelFunc {
 			loopCtx, cancel := context.WithCancel(context.Background())
-			go ivf.LoopIntoTrackUntil(loopCtx, l, sampleTrack, p.cameras.NewSource(), keyframeRequested)
+			go ivf.LoopIntoTrackUntil(loopCtx, l, sampleTrack, p.cameras.NewSource(), keyframeRequested, p.tuning.Keyframes.MinInterval)
 			return cancel
 		}
 	}
@@ -588,7 +592,7 @@ func (p *Plugin) joinViewer(ctx context.Context, l *log.Logger, roomID, userID s
 	l.Infof("recv transport created: %s", transport.ID)
 
 	// 4. Create recv PeerConnection.
-	recvPC, err = ms.StartRecvPC(l, p.clientIP, p.vp9PT, impairment)
+	recvPC, err = ms.StartRecvPC(l, p.tuning, p.clientIP, p.vp9PT, impairment)
 	if err != nil {
 		protooClient.Close()
 		return nil, nil, fmt.Errorf("%w: pion recv: %v", rtcbench.ErrCannotJoinRoom, err)
@@ -606,6 +610,7 @@ func (p *Plugin) joinViewer(ctx context.Context, l *log.Logger, roomID, userID s
 			RoomID:             roomID,
 			UserID:             userID,
 			Logger:             l,
+			Receiver:           &p.tuning.Receiver,
 			SendPLI: func() {
 				if writeErr := recvPC.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(ssrc)}}); writeErr != nil {
 					l.Errorf("[rtcp] WritePLI: %v", writeErr)

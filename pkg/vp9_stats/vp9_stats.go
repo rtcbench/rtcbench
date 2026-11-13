@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 	"github.com/rtcbench/rtcbench/pkg/vp9"
 )
 
@@ -173,6 +174,9 @@ type FrameStatistics struct {
 	frameWidth  uint16
 	frameHeight uint16
 
+	keyframeStartupUS, keyframeStallUS, keyframeRetryUS, inactivityUS, holdUS int64
+	maxPending                                                                int
+
 	intervalStart       int64
 	intervalBytes       int64
 	intervalFrames      int64
@@ -292,11 +296,21 @@ type SVCData struct {
 
 // NewFrameStatistics creates a FrameStatistics with the given ring buffer capacity.
 func NewFrameStatistics(bufferSize int) *FrameStatistics {
+	return NewTunedFrameStatistics(bufferSize, tuning.Default().Receiver)
+}
+
+func NewTunedFrameStatistics(bufferSize int, r tuning.Receiver) *FrameStatistics {
 	return &FrameStatistics{
-		bufferSize:    bufferSize,
-		packets:       make([]frameInfo, bufferSize),
-		frameComplete: make(map[uint32]bool),
-		pending:       make(map[uint32]*pendingPicture),
+		bufferSize:        bufferSize,
+		packets:           make([]frameInfo, bufferSize),
+		frameComplete:     make(map[uint32]bool),
+		pending:           make(map[uint32]*pendingPicture),
+		keyframeStartupUS: r.KeyframeRequest.StartupWait.Microseconds(),
+		keyframeStallUS:   r.KeyframeRequest.StallWait.Microseconds(),
+		keyframeRetryUS:   r.KeyframeRequest.RetryInterval.Microseconds(),
+		inactivityUS:      r.KeyframeRequest.InactivityTimeout.Microseconds(),
+		holdUS:            r.ReorderHold.Microseconds(),
+		maxPending:        r.MaxPendingPictures,
 	}
 }
 
@@ -438,17 +452,17 @@ func (stats *FrameStatistics) Tick(nowUS int64) {
 }
 
 func (stats *FrameStatistics) requestKeyframe(nowUS int64) {
-	if stats.onFrameLost == nil || nowUS-stats.lastPacketArrival >= 5_000_000 {
+	if stats.onFrameLost == nil || nowUS-stats.lastPacketArrival >= stats.inactivityUS {
 		return
 	}
-	keyframeWait := int64(3_000_000)
+	keyframeWait := stats.keyframeStallUS
 	if stats.framesComplete == 0 {
-		keyframeWait = 200_000
+		keyframeWait = stats.keyframeStartupUS
 	}
 	if nowUS-stats.lastDecodable < keyframeWait && (stats.framesComplete != 0 || !stats.hasAssembledNonKey) {
 		return
 	}
-	if stats.hasKeyframeRequest && nowUS-stats.lastKeyframeRequest < 200_000 {
+	if stats.hasKeyframeRequest && nowUS-stats.lastKeyframeRequest < stats.keyframeRetryUS {
 		return
 	}
 	for _, picture := range stats.pending {
@@ -624,7 +638,7 @@ func (stats *FrameStatistics) finalizePictures(now int64, incomingTimestamp *uin
 		sid := picture.decodableSID()
 		complete := sid == int(picture.maxSID)
 		newer := len(stats.pendingOrder) > 1
-		hold := len(stats.pendingOrder) <= 32 && now-picture.lastArrival < 200_000
+		hold := len(stats.pendingOrder) <= stats.maxPending && now-picture.lastArrival < stats.holdUS
 		if picture.flexible {
 			reference, reset := stats.flexibleReference(picture, sid, complete)
 			if reference.ready == 0 && hold {
