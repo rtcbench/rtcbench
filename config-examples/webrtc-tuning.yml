@@ -38,7 +38,7 @@ spec:
     directory: '/var/log/rtcbench'
   webrtc:
     bandwidthEstimation:
-      startBitrateKbps: 0
+      startBitrateKbps: 300
       minBitrateKbps: 0
       maxBitrateKbps: 1000000
       initialRTT: 200ms
@@ -71,7 +71,7 @@ spec:
       aimd:
         increasePerSecond: 1.08
         minIncreaseKbps: 1.0
-        nearCapacityRatio: 0.8
+        nearCapacityRatio: 0.0
         nearCapacityPacketBytes: 1200
         nearCapacityFrameRate: 30.0
         responseTimeOffset: 100ms
@@ -86,8 +86,8 @@ spec:
         capacityMinDeviation: 0.4
         capacityMaxDeviation: 2.5
         capacitySampleWeight: 0.05
-        staleCapacityAfter: 5s
-        applicationLimitedRatio: 0.7
+        staleCapacityAfter: 0s
+        applicationLimitedRatio: 0.0
         applicationLimitedWindow: 500ms
       loss:
         minPackets: 20
@@ -95,6 +95,47 @@ spec:
         decreaseThresholdPercent: 10.0
         decreaseFactor: 0.5
         decreaseInterval: 300ms
+      lossBased:
+        enabled: true
+        instantUpperBoundBwBalanceKbps: 100.0
+        instantUpperBoundLossOffset: 0.05
+        inherentLossUpperBoundBwBalanceKbps: 100.0
+        lossThresholdOfHighBandwidthPreference: 0.2
+        useByteLossRate: true
+        observationDurationLowerBound: 250ms
+        observationWindowSize: 15
+        minNumObservations: 3
+        bwRampupUpperBoundFactor: 1.5
+        bwRampupUpperBoundInHoldFactor: 1.2
+        bwRampupUpperBoundHoldThreshold: 1.3
+        boundBestCandidate: true
+        useInStartPhase: true
+        lowerBoundByAckedRateFactor: 1.0
+        holdDurationFactor: 2.0
+        paddingDuration: 2s
+      probing:
+        enabled: true
+        firstExponentialProbeScale: 3.0
+        secondExponentialProbeScale: 6.0
+        furtherExponentialProbeScale: 2.0
+        furtherProbeThreshold: 0.7
+        abortFurtherProbeIfMaxLowerThanCurrent: false
+        periodicAlrProbing: false
+        alrProbingInterval: 5s
+        alrProbeScale: 2.0
+        probeOnMaxAllocatedBitrateChange: true
+        firstAllocationProbeScale: 1.0
+        secondAllocationProbeScale: 2.0
+        allocationProbeLimitByCurrentScale: 2.0
+        minProbePacketsSent: 5
+        minProbeDuration: 15ms
+        minProbeDelta: 2ms
+        lossLimitedProbeScale: 1.5
+        skipIfEstimateLargerThanFractionOfMax: 0.0
+        skipProbeMaxAllocatedScale: 1.0
+        maxProbingBitrateKbps: 5000
+        maxProbeDelay: 10ms
+        minPacketSizeBytes: 200
     pacing:
       factor: 1.1
       burstInterval: 40ms

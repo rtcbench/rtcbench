@@ -39,7 +39,7 @@ Wire formats are not tunable. They follow their specifications and Chromium 149'
 
 | Key | Default | Controls | Chromium counterpart |
 | --- | --- | --- | --- |
-| `startBitrateKbps` | `0` | start of the estimate; 0 starts at the recording's measured bitrate | rtcbench; Chromium starts at 300 kbps (or the SDP's x-google-start-bitrate) and probes at 3 x and 6 x that at once, which rtcbench does not implement |
+| `startBitrateKbps` | `300` | start of the estimate; with `probing.enabled` the publisher probes at 3 x and 6 x this at once; 0 starts at the recording's measured bitrate | `PeerConnectionFactory` default start bitrate (an SDP x-google-start-bitrate would replace it); 0 is rtcbench's |
 | `minBitrateKbps` | `0` | lowest estimate; the estimate also stays above 5 kbps and the minimum of the VP9 base layer the publisher sends, max(30, (600 x sqrt(width x height) - 95000) / 1000) kbps | `kCongestionControllerMinBitrate` raised to the encoder's minimum (`WebRTC-Bwe-MinAllocAsLowerBound`, base layer `minBitrate`): 121 kbps for a 480x270 base layer, 49 kbps for 320x180 |
 | `maxBitrateKbps` | `1000000` | highest estimate; 0 means 1.5 x the recording's bitrate + 10 kbps | `SendSideBandwidthEstimation` `kDefaultMaxBitrate` (1 Gbps), used when the SDP sets no maximum; 0 is rtcbench's content bound |
 | `initialRTT` | `200ms` | round-trip time the rate controller uses until a receiver report measures one | `AimdRateControl` `kDefaultRtt` |
@@ -92,7 +92,7 @@ Send times are whole milliseconds and receive times are rounded down to 1 ms, an
 | --- | --- | --- | --- |
 | `increasePerSecond` | `1.08` | growth factor per second away from the link capacity | `AimdRateControl` multiplicative increase |
 | `minIncreaseKbps` | `1` | smallest multiplicative step | multiplicative increase minimum |
-| `nearCapacityRatio` | `0.8` | growth turns additive above this share of the link capacity; 0 makes it additive whenever a capacity is known | rtcbench; Chromium grows additively whenever a link capacity is known (0) |
+| `nearCapacityRatio` | `0` | growth turns additive above this share of the link capacity; 0 makes it additive whenever a capacity is known | `AimdRateControl` grows additively whenever a link capacity is known (0); other values are rtcbench's |
 | `nearCapacityPacketBytes` | `1200` | packet size in the additive step | near-max increase packet size |
 | `nearCapacityFrameRate` | `30` | frame rate in the additive step | near-max increase frame rate |
 | `responseTimeOffset` | `100ms` | additive response time is 2 x (RTT + this) | response time |
@@ -107,19 +107,72 @@ Send times are whole milliseconds and receive times are rounded down to 1 ms, an
 | `capacityMinDeviation` | `0.4` | lowest normalised deviation of the link capacity, and its starting value | `LinkCapacityEstimator` deviation clamp |
 | `capacityMaxDeviation` | `2.5` | highest normalised deviation | `LinkCapacityEstimator` deviation clamp |
 | `capacitySampleWeight` | `0.05` | weight of each overuse throughput in the link capacity and deviation averages | `LinkCapacityEstimator::OnOveruseDetected` |
-| `staleCapacityAfter` | `5s` | also forget it after this long of normal delivery; 0 turns this off | rtcbench; Chromium has no such reset (0 matches it) |
-| `applicationLimitedRatio` | `0.7` | no delay-based increase while less than this share of the target is being sent; 0 turns this off | rtcbench; Chromium 149 does not hold the delay-based estimate when application-limited (0 matches it) |
-| `applicationLimitedWindow` | `500ms` | window for the sent rate in that rule | rtcbench |
+| `staleCapacityAfter` | `0s` | also forget it after this long of normal delivery; 0 turns this off | Chromium has no such reset (0); other values are rtcbench's |
+| `applicationLimitedRatio` | `0` | no delay-based increase while less than this share of the target is being sent; 0 turns this off | Chromium 149 does not hold the delay-based estimate when application-limited (0); other values are rtcbench's |
+| `applicationLimitedWindow` | `500ms` | window for the sent rate in that rule | rtcbench (acts only with `applicationLimitedRatio` above 0) |
 
 ### bandwidthEstimation.loss
 
 | Key | Default | Controls | Chromium counterpart |
 | --- | --- | --- | --- |
 | `minPackets` | `20` | packets a receiver-report loss fraction needs; reports are added up until then | `SendSideBandwidthEstimation` `kLimitNumPackets` |
-| `increaseThresholdPercent` | `2` | without transport-wide feedback, loss at or below this lets the estimate grow 8% per second and higher loss up to `decreaseThresholdPercent` holds it; with transport-wide feedback any loss up to `decreaseThresholdPercent` lets it grow | classic loss-based branch `kDefaultLowLossThreshold`; with transport feedback Chromium 149 replaces this branch with LossBasedBweV2 after about 0.75 s, which rtcbench does not implement |
-| `decreaseThresholdPercent` | `10` | receiver-report loss above this cuts the estimate | classic loss-based branch `kDefaultHighLossThreshold`; LossBasedBweV2 instead caps the estimate at 100 kbps / (loss - 0.05) above 5% loss |
-| `decreaseFactor` | `0.5` | the cut is the estimate x (1 - this x the loss fraction); with transport-wide feedback not below the acknowledged rate | classic loss-based branch, (512 - fraction) / 512; the floor is LossBasedBweV2's lower bound |
+| `increaseThresholdPercent` | `2` | receiver-report loss at or below this lets the estimate grow 8% per second, and higher loss up to `decreaseThresholdPercent` holds it; these receiver-report rules apply only until `lossBased` is ready (three transport-feedback observations, about 0.75 s), without transport-wide feedback, or with `lossBased.enabled: false` | classic loss-based branch `kDefaultLowLossThreshold`, which Chromium 149 skips once LossBasedBweV2 is ready |
+| `decreaseThresholdPercent` | `10` | receiver-report loss above this cuts the estimate (same scope as `increaseThresholdPercent`) | classic loss-based branch `kDefaultHighLossThreshold` |
+| `decreaseFactor` | `0.5` | the cut is the estimate x (1 - this x the loss fraction) | classic loss-based branch, (512 - fraction) / 512 |
 | `decreaseInterval` | `300ms` | cuts are at least this plus the RTT apart, and one per loss fraction | `kBweDecreaseInterval` |
+
+### bandwidthEstimation.lossBased
+
+Chromium 149's LossBasedBweV2, which is on by default (the field-trial testing config's `WebRTC-Bwe-LossBasedBweV2` group repeats these defaults). Once it has `minNumObservations` observations of transport-wide feedback it replaces the receiver-report rules of `bandwidthEstimation.loss`. It fits a model of inherent loss plus loss from sending above a bandwidth to the recent observations, chooses among 1.02, 1 and 0.95 x the current estimate, the acknowledged rate (left out while application-limited and not padding) and the delay-based estimate, and keeps the result between `lowerBoundByAckedRateFactor` x the acknowledged rate and the lower of the delay-based estimate and `instantUpperBoundBwBalanceKbps` / (average loss - `instantUpperBoundLossOffset`). The cap is an upper bound, not where the estimate settles: in a closed-loop simulation of this algorithm under sustained random loss, the estimate decays toward the acknowledged rate from about 12% loss and reaches the minimum from 20%.
+
+| Key | Default | Controls | Chromium counterpart |
+| --- | --- | --- | --- |
+| `enabled` | `true` | use LossBasedBweV2; false keeps the receiver-report rules of `bandwidthEstimation.loss` for the whole call | `WebRTC-Bwe-LossBasedBweV2` `Enabled` |
+| `instantUpperBoundBwBalanceKbps` | `100` | above `instantUpperBoundLossOffset` average loss the estimate is capped at this / (loss - offset): 2 Mbps at 10% loss, 1 Mbps at 15%, 667 kbps at 20% | `InstantUpperBoundBwBalance` |
+| `instantUpperBoundLossOffset` | `0.05` | average loss up to which there is no cap | `InstantUpperBoundLossOffset` |
+| `inherentLossUpperBoundBwBalanceKbps` | `100` | the model may put at most 0.05 + this / the candidate rate of the loss down to the link rather than to sending too fast | `InherentLossUpperBoundBwBalance` |
+| `lossThresholdOfHighBandwidthPreference` | `0.2` | below this average loss the choice favours higher candidates, above it lower ones | `LossThresholdOfHighBandwidthPreference` |
+| `useByteLossRate` | `true` | measure loss in bytes rather than packets | `UseByteLossRate` |
+| `observationDurationLowerBound` | `250ms` | send-time span of one observation | `ObservationDurationLowerBound` |
+| `observationWindowSize` | `15` | observations kept, weighted 0.9 per observation of age; the average loss leaves out the highest-loss and lowest-loss observations unless the highest-loss one was sent at twice the median rate or more | `ObservationWindowSize` |
+| `minNumObservations` | `3` | observations before it replaces the receiver-report rules and, with `useInStartPhase`, ends the start phase that trusts the delay-based estimate and the REMB | `MinNumObservations` |
+| `bwRampupUpperBoundFactor` | `1.5` | while loss-limited, an increase stops at this x the acknowledged rate | `BwRampupUpperBoundFactor` |
+| `bwRampupUpperBoundInHoldFactor` | `1.2` | the same limit while the acknowledged rate is below `bwRampupUpperBoundHoldThreshold` x the last hold rate | `BwRampupUpperBoundInHoldFactor` |
+| `bwRampupUpperBoundHoldThreshold` | `1.3` | see `bwRampupUpperBoundInHoldFactor` | `BwRampupUpperBoundHoldThreshold` |
+| `boundBestCandidate` | `true` | when the bounds cut the chosen rate, keep the cut rate as the model's bandwidth and reset its inherent loss to 0 | `BoundBestCandidate` |
+| `useInStartPhase` | `true` | end the start phase once ready | `UseInStartPhase` |
+| `lowerBoundByAckedRateFactor` | `1` | the estimate stays at or above this x the acknowledged rate; 0 removes this floor | `LowerBoundByAckedRateFactor` |
+| `holdDurationFactor` | `2` | after a loss-limited drop the estimate is held at the dropped rate (or the acknowledged rate if higher) for 300 ms, this many times longer after each further drop up to 60 s, until the delay-based estimate is the limit again; 0 turns the hold off | `HoldDurationFactor` |
+| `paddingDuration` | `2s` | while it recovers from a loss-limited drop, pad up to the estimate for this long, or for as long as the estimate keeps rising, whatever `padding.enabled` says; 0 turns this padding off | `PaddingDuration`; the pacer pads up to the estimate in this state (`GoogCcNetworkController::GetPacingRates`) |
+
+### bandwidthEstimation.probing
+
+Probe clusters of padding (and of any media or retransmission that falls into them) that measure the path, as Chromium's `ProbeController`, `BitrateProber` and `ProbeBitrateEstimator` do. The defaults are libwebrtc's without field trials. Chromium 149's field-trial testing config, which Chromium applies unless it is a branded build or the config is turned off, sets `furtherExponentialProbeScale: 1.5`, `minProbeDelta: 20ms`, `skipIfEstimateLargerThanFractionOfMax: 0.9` and `alrProbeScale: 1.5` (`WebRTC-Bwe-ProbingConfiguration`); its other values need a network state estimate, which Chromium does not create.
+
+| Key | Default | Controls | Chromium counterpart |
+| --- | --- | --- | --- |
+| `enabled` | `true` | probe at the start, after each successful probe, after a large drop in or just after an application-limited period, and when the maximum allocated rate changes in one; false sends no probes | `ProbeController` (always on) |
+| `firstExponentialProbeScale` | `3` | first start probe, this x the start bitrate | `p1` |
+| `secondExponentialProbeScale` | `6` | second start probe, this x the start bitrate; 0 sends none | `p2` |
+| `furtherExponentialProbeScale` | `2` | after a probe result above `furtherProbeThreshold` x the last probe rate, probe at this x the result | `step_size`; the testing config sets 1.5 |
+| `furtherProbeThreshold` | `0.7` | share of the last probe rate a result must exceed to probe further | `further_probe_threshold` |
+| `abortFurtherProbeIfMaxLowerThanCurrent` | `false` | stop probing further once the estimate is above the probing maximum or 2 x the maximum allocated rate | `abort_further` |
+| `periodicAlrProbing` | `false` | probe every `alrProbingInterval` while application-limited | off for camera video: `RateControlSettings` `alr_probing` is false and no ALR experiment is set (`VideoSendStreamImpl`) |
+| `alrProbingInterval` | `5s` | interval of those probes | `alr_interval` |
+| `alrProbeScale` | `2` | those probes are at this x the estimate | `alr_scale`; the testing config sets 1.5 |
+| `probeOnMaxAllocatedBitrateChange` | `true` | while application-limited, probe when the publisher's maximum allocated rate (the sum of its VP9 layers' maximum rates) changes | `probe_max_allocation` |
+| `firstAllocationProbeScale` | `1` | first such probe at this x the new maximum allocated rate; 0 sends none | `alloc_p1` |
+| `secondAllocationProbeScale` | `2` | second at this x it; 0 sends none | `alloc_p2` |
+| `allocationProbeLimitByCurrentScale` | `2` | allocation probes stay at or below this x the estimate | `alloc_current_bwe_limit` |
+| `minProbePacketsSent` | `5` | probes per cluster | `min_probe_packets_sent` |
+| `minProbeDuration` | `15ms` | a cluster sends at least its rate x this | `min_probe_duration` |
+| `minProbeDelta` | `2ms` | each probe sends at least the cluster rate x this, then waits until the cluster's bytes match its rate | `min_probe_delta`; the testing config sets 20ms |
+| `lossLimitedProbeScale` | `1.5` | while `lossBased` is increasing from a loss-limited estimate, probes stay below this x the estimate; it sends none while decreasing or padding | `loss_limited_scale` |
+| `skipIfEstimateLargerThanFractionOfMax` | `0` | skip a probe when the estimate is above this x the lower of the probing maximum and `skipProbeMaxAllocatedScale` x the maximum allocated rate; 0 never skips | `skip_if_est_larger_than_fraction_of_max`; the testing config sets 0.9 |
+| `skipProbeMaxAllocatedScale` | `1` | scale of the maximum allocated rate in that rule | `skip_max_allocated_scale` |
+| `maxProbingBitrateKbps` | `5000` | highest probe when `maxBitrateKbps` sets no maximum (1000000 or more); probes also stay at or below 2 x the maximum allocated rate | `kDefaultMaxProbingBitrate` |
+| `maxProbeDelay` | `10ms` | a cluster whose next probe is later than this is dropped | `BitrateProberConfig` `max_probe_delay` |
+| `minPacketSizeBytes` | `200` | a cluster starts with the first packet of at least this, or of the cluster's probe size if smaller | `BitrateProberConfig` `min_packet_size` |
 
 ## pacing
 
@@ -143,7 +196,7 @@ Send times are whole milliseconds and receive times are rounded down to 1 ms, an
 
 | Key | Default | Controls | Chromium counterpart |
 | --- | --- | --- | --- |
-| `enabled` | `true` | send RTX padding up to the pad-up-to rate, at most the target, whenever media alone sends less, with every spatial layer on too | `PacingController::PaddingToAdd` |
+| `enabled` | `true` | send RTX padding up to the pad-up-to rate, at most the target, whenever media alone sends less, with every spatial layer on too; probes and `lossBased` recovery padding are separate | `PacingController::PaddingToAdd` |
 | `padUpToFactor` | `1.2` | pad up to this x the rate that enables every layer at the current resolution | `kVideoHysteresis` in `CalculateMaxPadBitrateBps`, recomputed when the quality scaler changes the resolution |
 | `minPayloadPaddingBytes` | `50` | send RTX copies of a recent packet while at least this much padding is wanted | `RTPSender::GeneratePadding` |
 | `maxPaddingSizeFactor` | `3` | a copy may overshoot the request up to this x | `GeneratePadding` overshoot limit |

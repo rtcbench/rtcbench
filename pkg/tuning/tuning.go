@@ -24,6 +24,8 @@ type BandwidthEstimation struct {
 	Trendline        Trendline     `yaml:"trendline"`
 	AIMD             AIMD          `yaml:"aimd"`
 	Loss             Loss          `yaml:"loss"`
+	LossBased        LossBased     `yaml:"lossBased"`
+	Probing          Probing       `yaml:"probing"`
 }
 
 type Throughput struct {
@@ -86,6 +88,51 @@ type Loss struct {
 	DecreaseThresholdPercent float64       `yaml:"decreaseThresholdPercent"`
 	DecreaseFactor           float64       `yaml:"decreaseFactor"`
 	DecreaseInterval         time.Duration `yaml:"decreaseInterval"`
+}
+
+type LossBased struct {
+	Enabled                                bool          `yaml:"enabled"`
+	InstantUpperBoundBwBalanceKbps         float64       `yaml:"instantUpperBoundBwBalanceKbps"`
+	InstantUpperBoundLossOffset            float64       `yaml:"instantUpperBoundLossOffset"`
+	InherentLossUpperBoundBwBalanceKbps    float64       `yaml:"inherentLossUpperBoundBwBalanceKbps"`
+	LossThresholdOfHighBandwidthPreference float64       `yaml:"lossThresholdOfHighBandwidthPreference"`
+	UseByteLossRate                        bool          `yaml:"useByteLossRate"`
+	ObservationDurationLowerBound          time.Duration `yaml:"observationDurationLowerBound"`
+	ObservationWindowSize                  int           `yaml:"observationWindowSize"`
+	MinNumObservations                     int           `yaml:"minNumObservations"`
+	BwRampupUpperBoundFactor               float64       `yaml:"bwRampupUpperBoundFactor"`
+	BwRampupUpperBoundInHoldFactor         float64       `yaml:"bwRampupUpperBoundInHoldFactor"`
+	BwRampupUpperBoundHoldThreshold        float64       `yaml:"bwRampupUpperBoundHoldThreshold"`
+	BoundBestCandidate                     bool          `yaml:"boundBestCandidate"`
+	UseInStartPhase                        bool          `yaml:"useInStartPhase"`
+	LowerBoundByAckedRateFactor            float64       `yaml:"lowerBoundByAckedRateFactor"`
+	HoldDurationFactor                     float64       `yaml:"holdDurationFactor"`
+	PaddingDuration                        time.Duration `yaml:"paddingDuration"`
+}
+
+type Probing struct {
+	Enabled                                bool          `yaml:"enabled"`
+	FirstExponentialProbeScale             float64       `yaml:"firstExponentialProbeScale"`
+	SecondExponentialProbeScale            float64       `yaml:"secondExponentialProbeScale"`
+	FurtherExponentialProbeScale           float64       `yaml:"furtherExponentialProbeScale"`
+	FurtherProbeThreshold                  float64       `yaml:"furtherProbeThreshold"`
+	AbortFurtherProbeIfMaxLowerThanCurrent bool          `yaml:"abortFurtherProbeIfMaxLowerThanCurrent"`
+	PeriodicALRProbing                     bool          `yaml:"periodicAlrProbing"`
+	ALRProbingInterval                     time.Duration `yaml:"alrProbingInterval"`
+	ALRProbeScale                          float64       `yaml:"alrProbeScale"`
+	ProbeOnMaxAllocatedBitrateChange       bool          `yaml:"probeOnMaxAllocatedBitrateChange"`
+	FirstAllocationProbeScale              float64       `yaml:"firstAllocationProbeScale"`
+	SecondAllocationProbeScale             float64       `yaml:"secondAllocationProbeScale"`
+	AllocationProbeLimitByCurrentScale     float64       `yaml:"allocationProbeLimitByCurrentScale"`
+	MinProbePacketsSent                    int           `yaml:"minProbePacketsSent"`
+	MinProbeDuration                       time.Duration `yaml:"minProbeDuration"`
+	MinProbeDelta                          time.Duration `yaml:"minProbeDelta"`
+	LossLimitedProbeScale                  float64       `yaml:"lossLimitedProbeScale"`
+	SkipIfEstimateLargerThanFractionOfMax  float64       `yaml:"skipIfEstimateLargerThanFractionOfMax"`
+	SkipProbeMaxAllocatedScale             float64       `yaml:"skipProbeMaxAllocatedScale"`
+	MaxProbingBitrateKbps                  int           `yaml:"maxProbingBitrateKbps"`
+	MaxProbeDelay                          time.Duration `yaml:"maxProbeDelay"`
+	MinPacketSizeBytes                     int           `yaml:"minPacketSizeBytes"`
 }
 
 type Pacing struct {
@@ -174,9 +221,10 @@ type KeyframeRequest struct {
 func Default() WebRTC {
 	return WebRTC{
 		BandwidthEstimation: BandwidthEstimation{
-			MaxBitrateKbps:  1_000_000,
-			InitialRTT:      200 * time.Millisecond,
-			FeedbackHistory: 60 * time.Second,
+			StartBitrateKbps: 300,
+			MaxBitrateKbps:   1_000_000,
+			InitialRTT:       200 * time.Millisecond,
+			FeedbackHistory:  60 * time.Second,
 			Throughput: Throughput{
 				WindowPackets:     20,
 				MaxWindowPackets:  500,
@@ -208,7 +256,7 @@ func Default() WebRTC {
 			AIMD: AIMD{
 				IncreasePerSecond:           1.08,
 				MinIncreaseKbps:             1,
-				NearCapacityRatio:           0.8,
+				NearCapacityRatio:           0,
 				NearCapacityPacketBytes:     1200,
 				NearCapacityFrameRate:       30,
 				ResponseTimeOffset:          100 * time.Millisecond,
@@ -223,8 +271,8 @@ func Default() WebRTC {
 				CapacityMinDeviation:        0.4,
 				CapacityMaxDeviation:        2.5,
 				CapacitySampleWeight:        0.05,
-				StaleCapacityAfter:          5 * time.Second,
-				ApplicationLimitedRatio:     0.7,
+				StaleCapacityAfter:          0,
+				ApplicationLimitedRatio:     0,
 				ApplicationLimitedWindow:    500 * time.Millisecond,
 			},
 			Loss: Loss{
@@ -233,6 +281,46 @@ func Default() WebRTC {
 				DecreaseThresholdPercent: 10,
 				DecreaseFactor:           0.5,
 				DecreaseInterval:         300 * time.Millisecond,
+			},
+			LossBased: LossBased{
+				Enabled:                                true,
+				InstantUpperBoundBwBalanceKbps:         100,
+				InstantUpperBoundLossOffset:            0.05,
+				InherentLossUpperBoundBwBalanceKbps:    100,
+				LossThresholdOfHighBandwidthPreference: 0.2,
+				UseByteLossRate:                        true,
+				ObservationDurationLowerBound:          250 * time.Millisecond,
+				ObservationWindowSize:                  15,
+				MinNumObservations:                     3,
+				BwRampupUpperBoundFactor:               1.5,
+				BwRampupUpperBoundInHoldFactor:         1.2,
+				BwRampupUpperBoundHoldThreshold:        1.3,
+				BoundBestCandidate:                     true,
+				UseInStartPhase:                        true,
+				LowerBoundByAckedRateFactor:            1.0,
+				HoldDurationFactor:                     2.0,
+				PaddingDuration:                        2 * time.Second,
+			},
+			Probing: Probing{
+				Enabled:                            true,
+				FirstExponentialProbeScale:         3,
+				SecondExponentialProbeScale:        6,
+				FurtherExponentialProbeScale:       2,
+				FurtherProbeThreshold:              0.7,
+				ALRProbingInterval:                 5 * time.Second,
+				ALRProbeScale:                      2,
+				ProbeOnMaxAllocatedBitrateChange:   true,
+				FirstAllocationProbeScale:          1,
+				SecondAllocationProbeScale:         2,
+				AllocationProbeLimitByCurrentScale: 2,
+				MinProbePacketsSent:                5,
+				MinProbeDuration:                   15 * time.Millisecond,
+				MinProbeDelta:                      2 * time.Millisecond,
+				LossLimitedProbeScale:              1.5,
+				SkipProbeMaxAllocatedScale:         1,
+				MaxProbingBitrateKbps:              5_000,
+				MaxProbeDelay:                      10 * time.Millisecond,
+				MinPacketSizeBytes:                 200,
 			},
 		},
 		Pacing: Pacing{

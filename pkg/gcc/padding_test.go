@@ -16,7 +16,7 @@ type wirePacket struct {
 }
 
 func paddedStream(t *testing.T, info *interceptor.StreamInfo) (*BandwidthEstimator, interceptor.RTPWriter, *[]wirePacket) {
-	e, err := NewBandwidthEstimator(1_000_000, 10_000_000)
+	e, err := NewTunedBandwidthEstimator(withoutProbing(), 1_000_000, 10_000_000)
 	if err != nil {
 		t.Fatal(err)
 	}

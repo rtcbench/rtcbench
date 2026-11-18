@@ -16,6 +16,7 @@ import (
 	"github.com/rtcbench/rtcbench/pkg/ivf"
 	"github.com/rtcbench/rtcbench/pkg/log"
 	"github.com/rtcbench/rtcbench/pkg/pionutil"
+	"github.com/rtcbench/rtcbench/pkg/tuning"
 	"github.com/rtcbench/rtcbench/pkg/vp9"
 	"github.com/rtcbench/rtcbench/pkg/vp9_stats"
 )
@@ -37,15 +38,17 @@ func (s *controlLoopSource) NextFrame() ([]byte, time.Duration, error) {
 
 func (s *controlLoopSource) SkipToKeyframe() bool { s.frame = (s.frame + 31) / 32 * 32; return true }
 
-func TestControlLoopCapSchedule(t *testing.T) {
-	if testing.Short() {
-		t.Skip("70-second network control-loop regression")
-	}
-	const initial = 3_500_000
-	layerRates := []int{200_000, 800_000, 2_500_000}
-	source := &controlLoopSource{}
-	const cap = 2_000_000
-	const downAt, upAt, endAt = 20, 40, 70
+type controlLoop struct {
+	estimator cc.BandwidthEstimator
+	router    *pionutil.ImpairmentRouter
+	statsMu   sync.Mutex
+	stats     *vp9_stats.FrameStatistics
+	received  atomic.Int64
+	started   time.Time
+}
+
+func startControlLoop(t *testing.T, profile *pionutil.ImpairmentProfile, layerRates []int, content int, source ivf.FrameSource, before func(*gcc.BandwidthEstimator)) *controlLoop {
+	t.Helper()
 	interfaces, err := net.Interfaces()
 	if err != nil {
 		t.Fatal(err)
@@ -80,9 +83,9 @@ func TestControlLoopCapSchedule(t *testing.T) {
 	if err = router.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer router.Stop()
-	profile := &pionutil.ImpairmentProfile{Name: "control", BandwidthBps: 10_000_000, BaseLatency: 20 * time.Millisecond, Seed: 7}
-	factories, _, err := gcc.SenderFactories(nil, initial, gcc.MaxBitrateFor(initial))
+	t.Cleanup(func() { router.Stop() })
+	start, _, maximum := tuning.Default().BandwidthEstimation.Bounds(content)
+	factories, _, err := gcc.SenderFactories(nil, start, maximum)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,9 +94,12 @@ func TestControlLoopCapSchedule(t *testing.T) {
 	factories = append(factories, gcc.KeyframeRequestInterceptor{Requested: keyframeRequested})
 	created := make(chan cc.BandwidthEstimator, 1)
 	probeFactory, err := cc.NewInterceptor(func() (cc.BandwidthEstimator, error) {
-		e, err := gcc.NewBandwidthEstimator(initial, gcc.MaxBitrateFor(initial))
+		e, err := gcc.NewBandwidthEstimator(start, maximum)
 		if err == nil {
 			e.PadThrough(padding)
+			if before != nil {
+				before(e)
+			}
 		}
 		return e, err
 	})
@@ -122,15 +128,15 @@ func TestControlLoopCapSchedule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer senderPC.Close()
+	t.Cleanup(func() { senderPC.Close() })
 	receiverPC, err := recvAPI.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer receiverPC.Close()
+	t.Cleanup(func() { receiverPC.Close() })
 	// The deferred closes change ICE state after the test has returned, when logging panics.
 	var finished atomic.Bool
-	defer finished.Store(true)
+	t.Cleanup(func() { finished.Store(true) })
 	senderPC.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
 		if !finished.Load() {
 			t.Logf("sender ICE: %s", state)
@@ -141,7 +147,7 @@ func TestControlLoopCapSchedule(t *testing.T) {
 			t.Logf("receiver ICE: %s", state)
 		}
 	})
-	estimator := <-created
+	loop := &controlLoop{estimator: <-created, router: router, stats: vp9_stats.NewFrameStatistics(768)}
 	track, err := pionutil.NewVP9RTPTrack("control")
 	if err != nil {
 		t.Fatal(err)
@@ -151,15 +157,19 @@ func TestControlLoopCapSchedule(t *testing.T) {
 		t.Fatal(err)
 	}
 	go pionutil.ReadSenderRTCP(sender)
-	var statsMu sync.Mutex
-	stats := vp9_stats.NewFrameStatistics(768)
-	var received atomic.Int64
-	receiverPC.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
-		statsMu.Lock()
-		stats.SetOnFrameLost(func(int64) {
+	receiverPC.OnTrack(func(remote *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+		go func() {
+			for {
+				if _, _, err := receiver.ReadRTCP(); err != nil {
+					return
+				}
+			}
+		}()
+		loop.statsMu.Lock()
+		loop.stats.SetOnFrameLost(func(int64) {
 			_ = receiverPC.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(remote.SSRC())}})
 		})
-		statsMu.Unlock()
+		loop.statsMu.Unlock()
 		for {
 			packet, attributes, err := remote.ReadRTP()
 			if err != nil {
@@ -173,10 +183,10 @@ func TestControlLoopCapSchedule(t *testing.T) {
 			if vp9.ParseVP9PayloadDescriptor(packet.Payload, &desc) != nil {
 				continue
 			}
-			received.Add(int64(len(packet.Payload)))
-			statsMu.Lock()
-			stats.AcceptPacket(time.Now().UnixMicro(), packet.SequenceNumber, packet.Timestamp, len(packet.Payload), &desc, packet.Marker)
-			statsMu.Unlock()
+			loop.received.Add(int64(len(packet.Payload)))
+			loop.statsMu.Lock()
+			loop.stats.AcceptPacket(time.Now().UnixMicro(), packet.SequenceNumber, packet.Timestamp, len(packet.Payload), &desc, packet.Marker)
+			loop.statsMu.Unlock()
 		}
 	})
 	connected := make(chan struct{})
@@ -230,15 +240,32 @@ func TestControlLoopCapSchedule(t *testing.T) {
 		t.Fatal("loopback receiver DTLS transport timed out")
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	cfg := ivf.SVCConfig{Pad: padding.Pad, KeyframeRequested: keyframeRequested, NumSpatialLayers: 3, NumTemporalLayers: 3, TargetBitrateBps: initial, LayerBitratesBps: layerRates, Widths: []uint16{480, 960, 1920}, Heights: []uint16{270, 540, 1080}}
+	cfg := ivf.SVCConfig{Pad: padding.Pad, KeyframeRequested: keyframeRequested, NumSpatialLayers: 3, NumTemporalLayers: 3, TargetBitrateBps: content, LayerBitratesBps: layerRates, Widths: []uint16{480, 960, 1920}, Heights: []uint16{270, 540, 1080}, MaxAllocatedBitrate: padding.SetMaxAllocatedBitrate}
 	cfg.PaddingBitrateBps = ivf.PadUpToBitrate(cfg)
 	done := make(chan struct{})
+	loop.started = time.Now()
 	go func() {
 		defer close(done)
-		ivf.SVCLoopIntoTrackUntil(ctx, log.NewRegistry(nil, nil).NewLogger("control", ""), track, source, cfg, estimator.GetTargetBitrate)
+		ivf.SVCLoopIntoTrackUntil(ctx, log.NewRegistry(nil, nil).NewLogger("control", ""), track, source, cfg, loop.estimator.GetTargetBitrate)
 	}()
-	defer func() { cancel(); <-done }()
+	t.Cleanup(func() { cancel(); <-done })
+	return loop
+}
+
+func TestControlLoopCapSchedule(t *testing.T) {
+	if testing.Short() {
+		t.Skip("75-second network control-loop regression")
+	}
+	const initial = 3_500_000
+	layerRates := []int{200_000, 800_000, 2_500_000}
+	const cap = 2_000_000
+	const downAt, upAt, endAt = 20, 40, 75
+	profile := &pionutil.ImpairmentProfile{Name: "control", BandwidthBps: 10_000_000, BaseLatency: 20 * time.Millisecond, Seed: 7}
+	loop := startControlLoop(t, profile, layerRates, initial, &controlLoopSource{}, nil)
+	estimator, router := loop.estimator, loop.router
+	stats := loop.stats
+	statsMu := &loop.statsMu
+	received := &loop.received
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	lastBytes := int64(0)
@@ -252,7 +279,7 @@ func TestControlLoopCapSchedule(t *testing.T) {
 			minimum, maximum = min(minimum, rate), max(maximum, rate)
 		}
 	})
-	topBefore, topOff, topAfter := false, false, false
+	topBefore, topOff, topAfter, joinTop := false, false, false, false
 	var violations []string
 	for tick := 1; tick <= endAt*5; tick++ {
 		<-ticker.C
@@ -273,13 +300,20 @@ func TestControlLoopCapSchedule(t *testing.T) {
 		if second > endAt-5 && (sample.FrameSID != 2 || sample.IntervalFPS <= 0 || receiverRate < initial*4/5) {
 			violations = append(violations, fmt.Sprintf("%ds recovery: SID=%d fps=%.2f receiver=%d", second, sample.FrameSID, sample.IntervalFPS, receiverRate))
 		}
+		if second < downAt && sample.FrameSID == 2 && !joinTop {
+			joinTop = true
+			t.Logf("top layer received in second %d after the join", second)
+		}
 		if second >= downAt-10 && second < downAt && sample.FrameSID == 2 {
 			topBefore = true
 		}
 		if second >= downAt+1 && second <= downAt+5 && sample.FrameSID < 2 {
 			topOff = true
 		}
-		if second >= upAt+1 && second <= upAt+25 && sample.FrameSID == 2 {
+		if second >= upAt+1 && second <= upAt+30 && sample.FrameSID == 2 {
+			if !topAfter {
+				t.Logf("top layer back %ds after the cap was lifted", second-upAt)
+			}
 			topAfter = true
 		}
 		if second >= downAt+5 && second < upAt {
@@ -314,7 +348,7 @@ func TestControlLoopCapSchedule(t *testing.T) {
 	t.Logf("settled target range including callbacks: %d..%d bps", minimum, maximum)
 	estimateMu.Unlock()
 	if !topBefore || !topOff || !topAfter || len(violations) > 0 {
-		t.Fatalf("top before=%v off within5s=%v recovered within25s=%v estimate violations=%v", topBefore, topOff, topAfter, violations)
+		t.Fatalf("top before=%v off within5s=%v recovered within30s=%v estimate violations=%v", topBefore, topOff, topAfter, violations)
 	}
 }
 

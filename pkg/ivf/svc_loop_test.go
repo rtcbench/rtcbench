@@ -444,3 +444,27 @@ func TestPadUpToFollowsTheResolutionFamily(t *testing.T) {
 		t.Fatalf("pad-up-to after the step %d want %d", s.pad.upTo, want)
 	}
 }
+
+func TestLossBasedRecoveryPadsUpToTheTarget(t *testing.T) {
+	padToTarget := false
+	cfg := SVCConfig{NumSpatialLayers: 3, NumTemporalLayers: 3, PaddingBitrateBps: 1_000_000, Pad: func(int) int { return 0 }, PadToTarget: func() bool { return padToTarget }}
+	s := newSVCSender(nil, nil, NewMemSource(&PreloadedCameras{}), cfg, func() int { return 3_000_000 })
+	if got := s.padRate(3_000_000); got != 1_000_000 {
+		t.Fatalf("pad rate %v outside loss recovery", got)
+	}
+	padToTarget = true
+	if got := s.padRate(3_000_000); got != 3_000_000 {
+		t.Fatalf("pad rate %v while recovering from loss", got)
+	}
+	off := tuning.Default()
+	off.Padding.Enabled = false
+	cfg.Tuning = &off
+	s = newSVCSender(nil, nil, NewMemSource(&PreloadedCameras{}), cfg, func() int { return 3_000_000 })
+	if got := s.padRate(3_000_000); got != 3_000_000 {
+		t.Fatalf("pad rate %v with padding.enabled false while recovering from loss", got)
+	}
+	padToTarget = false
+	if got := s.padRate(3_000_000); got != 0 {
+		t.Fatalf("pad rate %v with padding.enabled false", got)
+	}
+}

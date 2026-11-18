@@ -381,6 +381,8 @@ func (p *Plugin) publishVideo(ctx context.Context, l *log.Logger, room *lksdk.Ro
 	}
 	svc.Config.PaddingBitrateBps = ivf.PadUpToBitrate(svc.Config)
 	svc.Config.Pad = padding.Pad
+	svc.Config.PadToTarget = padding.PadToTarget
+	svc.Config.MaxAllocatedBitrate = padding.SetMaxAllocatedBitrate
 	loopCtx, cancel := context.WithCancel(context.Background())
 
 	if svc.Enabled {

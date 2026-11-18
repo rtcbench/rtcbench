@@ -512,7 +512,7 @@ func TestHeavyLossCutsOncePerFractionAndInterval(t *testing.T) {
 	}
 }
 
-func TestHeavyLossCutStopsAtAcknowledgedRateOnlyWithTransportFeedback(t *testing.T) {
+func TestHeavyLossClassicCutIgnoresAcknowledgedRate(t *testing.T) {
 	for _, transportFed := range []bool{true, false} {
 		e, _ := NewBandwidthEstimator(2_000_000, 5_000_000)
 		e.AddStream(&interceptor.StreamInfo{SSRC: 1}, nil)
@@ -526,17 +526,13 @@ func TestHeavyLossCutStopsAtAcknowledgedRateOnlyWithTransportFeedback(t *testing
 		if err := lossReports(e, now, 200, 30); err != nil {
 			t.Fatal(err)
 		}
-		want := math.Floor(2_000_000 * (512 - 76) / 512.)
-		if transportFed {
-			want = 1_900_000
-		}
-		if e.lossTarget != want {
+		if want := math.Floor(2_000_000 * (512 - 76) / 512.); e.lossTarget != want {
 			t.Fatalf("transport feedback %v: cut to %f, want %f", transportFed, e.lossTarget, want)
 		}
 	}
 }
 
-func TestModerateLossHoldsOnlyWithoutTransportFeedback(t *testing.T) {
+func TestModerateLossHoldsTheClassicBranch(t *testing.T) {
 	for _, transportFed := range []bool{true, false} {
 		e, _ := NewBandwidthEstimator(1_000_000, 5_000_000)
 		e.AddStream(&interceptor.StreamInfo{SSRC: 1}, nil)
@@ -557,12 +553,21 @@ func TestModerateLossHoldsOnlyWithoutTransportFeedback(t *testing.T) {
 		if err := e.WriteRTCP(nil, nil); err != nil {
 			t.Fatal(err)
 		}
-		grew := e.lossTarget > 1_000_000
-		if grew != transportFed {
+		if e.lossTarget != 1_000_000 {
 			t.Fatalf("transport feedback %v: 5%% loss gave %f", transportFed, e.lossTarget)
 		}
-		if transportFed && e.lossTarget != 1_168_480 {
-			t.Fatalf("increase is not 1.08 x the last second's minimum + 1 kbps: %f", e.lossTarget)
+		if err := lossReports(e, now, 300, 6); err != nil {
+			t.Fatal(err)
+		}
+		if e.lossFraction != 2 || e.lossTarget != 1_081_000 {
+			t.Fatalf("1%% loss: fraction %d, increase to %f, want 1.08 x the last second's minimum + 1 kbps", e.lossFraction, e.lossTarget)
+		}
+		now = now.Add(time.Second)
+		if err := e.WriteRTCP(nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if e.lossTarget != 1_168_480 {
+			t.Fatalf("1%% loss a second later: %f", e.lossTarget)
 		}
 	}
 }

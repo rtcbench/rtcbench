@@ -33,6 +33,18 @@ func (c *checker) between(name string, v, lo, hi float64) {
 	}
 }
 
+func (c *checker) belowOne(name string, v float64) {
+	if !(v >= 0 && v < 1) {
+		c.fail(name, "at least 0 and less than 1", v)
+	}
+}
+
+func (c *checker) aboveOne(name string, v float64) {
+	if !(v > 1) {
+		c.fail(name, "greater than 1", v)
+	}
+}
+
 func (c *checker) duration(name string, d time.Duration, allowZero bool) {
 	if d < 0 || d == 0 && !allowZero {
 		rule := "a positive duration"
@@ -119,6 +131,41 @@ func (t WebRTC) Validate() error {
 	c.between("bandwidthEstimation.loss.decreaseThresholdPercent", l.DecreaseThresholdPercent, 0, 100)
 	c.between("bandwidthEstimation.loss.decreaseFactor", l.DecreaseFactor, 0, 1)
 	c.duration("bandwidthEstimation.loss.decreaseInterval", l.DecreaseInterval, true)
+
+	lb := b.LossBased
+	c.positive("bandwidthEstimation.lossBased.instantUpperBoundBwBalanceKbps", lb.InstantUpperBoundBwBalanceKbps)
+	c.belowOne("bandwidthEstimation.lossBased.instantUpperBoundLossOffset", lb.InstantUpperBoundLossOffset)
+	c.positive("bandwidthEstimation.lossBased.inherentLossUpperBoundBwBalanceKbps", lb.InherentLossUpperBoundBwBalanceKbps)
+	c.belowOne("bandwidthEstimation.lossBased.lossThresholdOfHighBandwidthPreference", lb.LossThresholdOfHighBandwidthPreference)
+	c.duration("bandwidthEstimation.lossBased.observationDurationLowerBound", lb.ObservationDurationLowerBound, false)
+	c.atLeast("bandwidthEstimation.lossBased.observationWindowSize", float64(lb.ObservationWindowSize), 2)
+	c.atLeast("bandwidthEstimation.lossBased.minNumObservations", float64(lb.MinNumObservations), 1)
+	c.aboveOne("bandwidthEstimation.lossBased.bwRampupUpperBoundFactor", lb.BwRampupUpperBoundFactor)
+	c.aboveOne("bandwidthEstimation.lossBased.bwRampupUpperBoundInHoldFactor", lb.BwRampupUpperBoundInHoldFactor)
+	c.atLeast("bandwidthEstimation.lossBased.bwRampupUpperBoundHoldThreshold", lb.BwRampupUpperBoundHoldThreshold, 0)
+	c.atLeast("bandwidthEstimation.lossBased.lowerBoundByAckedRateFactor", lb.LowerBoundByAckedRateFactor, 0)
+	c.atLeast("bandwidthEstimation.lossBased.holdDurationFactor", lb.HoldDurationFactor, 0)
+	c.duration("bandwidthEstimation.lossBased.paddingDuration", lb.PaddingDuration, true)
+
+	pr := b.Probing
+	c.positive("bandwidthEstimation.probing.firstExponentialProbeScale", pr.FirstExponentialProbeScale)
+	c.atLeast("bandwidthEstimation.probing.secondExponentialProbeScale", pr.SecondExponentialProbeScale, 0)
+	c.positive("bandwidthEstimation.probing.furtherExponentialProbeScale", pr.FurtherExponentialProbeScale)
+	c.between("bandwidthEstimation.probing.furtherProbeThreshold", pr.FurtherProbeThreshold, 0, 1)
+	c.duration("bandwidthEstimation.probing.alrProbingInterval", pr.ALRProbingInterval, false)
+	c.positive("bandwidthEstimation.probing.alrProbeScale", pr.ALRProbeScale)
+	c.atLeast("bandwidthEstimation.probing.firstAllocationProbeScale", pr.FirstAllocationProbeScale, 0)
+	c.atLeast("bandwidthEstimation.probing.secondAllocationProbeScale", pr.SecondAllocationProbeScale, 0)
+	c.positive("bandwidthEstimation.probing.allocationProbeLimitByCurrentScale", pr.AllocationProbeLimitByCurrentScale)
+	c.atLeast("bandwidthEstimation.probing.minProbePacketsSent", float64(pr.MinProbePacketsSent), 1)
+	c.duration("bandwidthEstimation.probing.minProbeDuration", pr.MinProbeDuration, false)
+	c.duration("bandwidthEstimation.probing.minProbeDelta", pr.MinProbeDelta, false)
+	c.positive("bandwidthEstimation.probing.lossLimitedProbeScale", pr.LossLimitedProbeScale)
+	c.atLeast("bandwidthEstimation.probing.skipIfEstimateLargerThanFractionOfMax", pr.SkipIfEstimateLargerThanFractionOfMax, 0)
+	c.positive("bandwidthEstimation.probing.skipProbeMaxAllocatedScale", pr.SkipProbeMaxAllocatedScale)
+	c.atLeast("bandwidthEstimation.probing.maxProbingBitrateKbps", float64(pr.MaxProbingBitrateKbps), 1)
+	c.duration("bandwidthEstimation.probing.maxProbeDelay", pr.MaxProbeDelay, true)
+	c.atLeast("bandwidthEstimation.probing.minPacketSizeBytes", float64(pr.MinPacketSizeBytes), 0)
 
 	p := t.Pacing
 	c.positive("pacing.factor", p.Factor)
