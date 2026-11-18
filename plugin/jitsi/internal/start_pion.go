@@ -80,6 +80,8 @@ func (c *Client) startPion(state *model.ConnectionState, impairment *pionutil.Im
 			svcCfg.SendCounts = padding.SendCounts
 			svcCfg.PaddingBitrateBps = ivfpkg.PadUpToBitrate(svcCfg)
 			svcCfg.Pad = padding.Pad
+			svcCfg.PadToTarget = padding.PadToTarget
+			svcCfg.MaxAllocatedBitrate = padding.SetMaxAllocatedBitrate
 			start, _, maximum := c.tuning.BandwidthEstimation.Bounds(svcCfg.TargetBitrateBps)
 			factories, getBitrate, err := gcc.SenderFactories(c.tuning, start, maximum, padding)
 			if err != nil {

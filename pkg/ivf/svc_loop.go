@@ -35,6 +35,9 @@ type SVCConfig struct {
 	Ladder     *Ladder
 	SendCounts func() (media, repair int64)
 
+	MaxAllocatedBitrate func(bps int)
+	PadToTarget         func() bool
+
 	KeyframeRequested *atomic.Bool
 }
 
@@ -213,7 +216,29 @@ func newSVCSender(l *log.Logger, track *webrtc.TrackLocalStaticRTP, src FrameSou
 			s.scaler = newQualityScaler(time.Now(), t.Encoder.QualityScaler)
 		}
 	}
+	s.reportMaxAllocated()
 	return s
+}
+
+func (s *svcSender) reportMaxAllocated() {
+	if s.cfg.MaxAllocatedBitrate == nil {
+		return
+	}
+	widths, heights := s.cfg.Widths, s.cfg.Heights
+	if s.ladder != nil {
+		widths, heights = s.cfg.Ladder.familySizes(s.family, s.cfg.NumSpatialLayers)
+	}
+	if bps := svcMaxBitrate(widths, heights); bps > 0 {
+		s.cfg.MaxAllocatedBitrate(bps)
+	}
+}
+
+func svcMaxBitrate(widths, heights []uint16) int {
+	total := 0
+	for i := range min(len(widths), len(heights)) {
+		total += int((1.6*float64(widths[i])*float64(heights[i])+50_000)/1000) * 1000
+	}
+	return total
 }
 
 func (s *svcSender) target() int {
@@ -224,7 +249,13 @@ func (s *svcSender) target() int {
 }
 
 func (s *svcSender) padRate(target int) float64 {
-	if s.targetBitrate == nil || s.cfg.Pad == nil || !s.t.Padding.Enabled {
+	if s.targetBitrate == nil || s.cfg.Pad == nil {
+		return 0
+	}
+	if s.cfg.PadToTarget != nil && s.cfg.PadToTarget() {
+		return float64(max(0, target))
+	}
+	if !s.t.Padding.Enabled {
 		return 0
 	}
 	return s.pad.rate(target)
@@ -409,6 +440,7 @@ func (s *svcSender) observe(now time.Time, adjusted []float64, tid uint8, layers
 		if s.cfg.PaddingBitrateBps > 0 {
 			s.pad.upTo = padUpTo(s.t.Padding, s.cfg.Ladder.startsFor(next))
 		}
+		s.reportMaxAllocated()
 	}
 }
 

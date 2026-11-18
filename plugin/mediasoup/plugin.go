@@ -398,6 +398,8 @@ func (p *Plugin) joinSender(ctx context.Context, l *log.Logger, roomID, userID s
 	}
 	svc.Config.PaddingBitrateBps = ivf.PadUpToBitrate(svc.Config)
 	svc.Config.Pad = padding.Pad
+	svc.Config.PadToTarget = padding.PadToTarget
+	svc.Config.MaxAllocatedBitrate = padding.SetMaxAllocatedBitrate
 
 	var (
 		pc        *webrtc.PeerConnection

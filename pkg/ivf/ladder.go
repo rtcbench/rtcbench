@@ -228,6 +228,19 @@ func (l *Ladder) encodingFor(layers, budget, family int) int {
 
 func (l *Ladder) startsFor(family int) []int { return l.familyStarts[family] }
 
+func (l *Ladder) familySizes(family, layers int) (widths, heights []uint16) {
+	for _, e := range l.encodings {
+		if e.base == family && len(e.widths) > len(widths) && len(e.widths) == len(e.heights) {
+			widths, heights = e.widths, e.heights
+		}
+	}
+	widths, heights = append([]uint16(nil), widths...), append([]uint16(nil), heights...)
+	for len(widths) > 0 && len(widths) < layers {
+		widths, heights = append(widths, widths[len(widths)-1]*2), append(heights, heights[len(heights)-1]*2)
+	}
+	return widths, heights
+}
+
 // family returns the resolution family next to the given one: the lower for dir -1, the
 // higher for +1, or the same when there is none.
 func (l *Ladder) family(base, dir int) int {

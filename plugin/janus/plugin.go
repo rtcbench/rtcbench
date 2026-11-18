@@ -400,6 +400,8 @@ func (p *Plugin) startSender(l *log.Logger, session *janus.Session, handleID int
 	}
 	svc.Config.PaddingBitrateBps = ivf.PadUpToBitrate(svc.Config)
 	svc.Config.Pad = padding.Pad
+	svc.Config.PadToTarget = padding.PadToTarget
+	svc.Config.MaxAllocatedBitrate = padding.SetMaxAllocatedBitrate
 
 	var (
 		pc        *webrtc.PeerConnection

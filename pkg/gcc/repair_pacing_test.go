@@ -246,7 +246,7 @@ func TestSameSSRCRepairUsesOriginalPacketIdentity(t *testing.T) {
 
 func TestPacedRepairGetsTransportSequenceAtSendTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		e, _ := NewBandwidthEstimator(1_000_000, 2_000_000)
+		e, _ := NewTunedBandwidthEstimator(withoutProbing(), 1_000_000, 2_000_000)
 		defer e.Close()
 		sequences := make(chan uint16, 3)
 		writer := e.AddStream(&interceptor.StreamInfo{SSRC: 1, SSRCRetransmission: 2, RTPHeaderExtensions: []interceptor.RTPHeaderExtension{{ID: 3, URI: "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"}}}, interceptor.RTPWriterFunc(func(h *rtp.Header, p []byte, _ interceptor.Attributes) (int, error) {
