@@ -146,6 +146,7 @@ export function ViewersSection({
         label="Viewers"
         empty={live ? "Waiting for viewers to receive video" : "No viewers"}
         rows={viewers}
+        pageSize={100}
         rowKey={(v) => v.nickname}
         defaultSort={{ column: "viewer", direction: "asc" }}
         columns={columns}

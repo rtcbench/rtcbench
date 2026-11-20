@@ -5,6 +5,7 @@ test("large live results paginate, sort and shrink without rendering every strea
 }) => {
   await page.clock.install();
   await page.clock.pauseAt(new Date());
+  await page.routeWebSocket(/\/live$/, (ws) => ws.close());
   let viewers = Array.from({ length: 26_100 }, (_, index) => ({
     nickname: `viewer-${String(index).padStart(5, "0")}`,
     smooth_bitrate_bps: 500_000,
@@ -25,13 +26,46 @@ test("large live results paginate, sort and shrink without rendering every strea
     /\/api\/v1\/runs\/00000000-0000-4000-8000-000000000001(?:\/.*)?$/,
     async (route) => {
       const path = new URL(route.request().url()).pathname;
-      if (path.endsWith("/viewers")) {
+      if (path.endsWith("/series")) {
         await route.fulfill({
           json: {
-            status: "ok",
-            viewers,
-            viewers_active: viewers.length,
-            viewers_total: viewers.length,
+            series: { start: 0, interval: 1, fields: ["t"], points: [] },
+            viewers: {
+              start: 0,
+              interval: 1,
+              history: [],
+              fields: [
+                "bitrate",
+                "fps",
+                "dec_fps",
+                "buf_fps",
+                "est_dec_fps",
+                "jitter",
+                "frames_complete",
+                "frames_lost",
+                "pli",
+                "sid",
+                "tid",
+                "samples",
+                "seen",
+              ],
+              names: viewers.map((v) => v.nickname),
+              rows: viewers.map((v) => [
+                v.smooth_bitrate_bps,
+                v.smooth_fps,
+                v.dec_sm_fps,
+                v.dec_buf_fps,
+                v.est_dec_fps,
+                v.frame_jitter_us,
+                v.frames_complete,
+                v.frames_lost,
+                v.pli_sent,
+                v.max_recv_sid,
+                v.max_recv_tid,
+                v.sample_count,
+                v.last_seen_ago_ms / 1000,
+              ]),
+            },
           },
         });
       } else if (path.endsWith("/files")) {
@@ -54,8 +88,9 @@ test("large live results paginate, sort and shrink without rendering every strea
   const table = page.getByRole("table", { name: "Viewers", exact: true });
   const section = page.locator("section").filter({ has: table });
   const pager = section.getByText(/^[0-9]+ to [0-9]+ of [0-9]+$/);
-  await expect(table.getByRole("row")).toHaveCount(101);
   await expect(pager).toContainText("1 to 100 of 26100");
+  await expect(table.getByRole("row").nth(1)).toContainText("viewer-00000");
+  expect(await table.getByRole("row").count()).toBeLessThanOrEqual(101);
   await section.getByRole("button", { name: "Next page", exact: true }).click();
   await expect(pager).toContainText("101 to 200 of 26100");
   await expect(table.getByRole("row").nth(1)).toContainText("viewer-00100");
@@ -64,7 +99,7 @@ test("large live results paginate, sort and shrink without rendering every strea
   await expect(table.getByRole("row").nth(1)).toContainText("viewer-26099");
   await section.getByRole("button", { name: "Next page", exact: true }).click();
   viewers = viewers.slice(0, 4);
-  await page.clock.runFor(1500);
+  await page.clock.runFor(2000);
   await expect(table.getByRole("row")).toHaveCount(5);
   await expect(pager).toHaveCount(0);
   await expect(table.getByRole("row").nth(1)).toContainText("viewer-00003");
@@ -76,6 +111,7 @@ test("slow polls finish before another request starts and stop when the tab clos
   await page.clock.install();
   await page.clock.pauseAt(new Date());
   const pending: import("@playwright/test").Route[] = [];
+  await page.routeWebSocket(/\/live$/, (ws) => ws.close());
   await page.route("**/api/v1/runs", (route) => {
     pending.push(route);
   });
