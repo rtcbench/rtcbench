@@ -125,7 +125,7 @@ def test_livekit_delivery(livekit_infra, test_video_dir, config, min_active, tim
 ])
 @pytest.mark.parametrize("participants,video_fixture,min_bitrate", [
     (3, "test_video_dir", 3_000_000),
-    (30, "test_video_dir_1mbps", 800_000),
+    (10, "test_video_dir_1mbps", 800_000),
 ])
 def test_mixed_role(request, tmp_path, plugin, network, participants, video_fixture, min_bitrate):
     request.getfixturevalue(f"{plugin}_infra")

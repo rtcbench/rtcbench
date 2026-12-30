@@ -249,8 +249,10 @@ func (c *Client) startPion(state *model.ConnectionState, impairment *pionutil.Im
 
 	pc.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
 		if !strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeVP9) {
+			// Keep reading past packets with no codec here, such as the bridge's
+			// padding-only probes, so they stay in transport-wide CC feedback.
 			for {
-				if _, _, err := track.ReadRTP(); err != nil {
+				if _, _, err := track.ReadRTP(); err != nil && !errors.Is(err, webrtc.ErrCodecNotFound) {
 					return
 				}
 			}
