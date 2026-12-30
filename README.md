@@ -21,6 +21,24 @@ make
 - YAML-first configs live in [`config-examples/`](config-examples), including [`config-examples/churn.yml`](config-examples/churn.yml) for the built-in churn scenario.
 - Code-first programmable usage lives in [`examples/`](examples), including [`examples/custom-scenario/main.go`](examples/custom-scenario/main.go).
 
+### Paper
+
+[RTCBench: A Scalable Benchmarking Framework for Multi-Party Video Conferencing](https://dl.acm.org/doi/10.1145/3767308.3835424). Evan Ram, Tuan Tran, Youngwook Son, and Sangtae Ha. ACM Multimedia 2026.
+
+Please cite RTCBench using the following BibTeX:
+
+```bibtex
+@inproceedings{ram2026rtcbench,
+  title = {RTCBench: A Scalable Benchmarking Framework for Multi-Party Video Conferencing},
+  author = {Ram, Evan and Tran, Tuan and Son, Youngwook and Ha, Sangtae},
+  booktitle = {Proceedings of the 34th ACM International Conference on Multimedia (MM '26)},
+  publisher = {ACM},
+  address = {Rio de Janeiro, Brazil},
+  year = {2026},
+  doi = {10.1145/3767308.3835424}
+}
+```
+
 ### Contribution
 
 Created by [Evan Ram](https://linkedin.com/in/evanram) in the [Internet Systems Lab](https://netstech.org) at the [University of Colorado Boulder](https://colorado.edu).

@@ -574,7 +574,7 @@ _MEDIASOUP_HTML = """<!DOCTYPE html>
 <div id="grid" style="display:grid;grid-template-columns:repeat(2,1fr);gap:8px;
      padding:8px;min-height:calc(100vh - 40px);box-sizing:border-box;"></div>
 <script type="module">
-import { Device } from 'https://esm.sh/mediasoup-client@3';
+import { Device } from 'https://esm.sh/mediasoup-client@3.26.0';
 
 const WS_URL = "MEDIASOUP_WS_URL";
 const ROOM_ID = "MEDIASOUP_ROOM_ID";
@@ -755,7 +755,7 @@ def _prefetch_mediasoup_client():
     """
     if any(k.startswith("https://esm.sh/") for k in _CDN_CACHE):
         return
-    to_fetch = ["https://esm.sh/mediasoup-client@3"]
+    to_fetch = ["https://esm.sh/mediasoup-client@3.26.0"]
     while to_fetch:
         url = to_fetch.pop(0)
         if url in _CDN_CACHE:

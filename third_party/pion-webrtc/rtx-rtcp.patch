@@ -263,3 +263,38 @@ new file mode 100644
 +		}
 +	}
 +}
+diff --git a/peerconnection.go b/peerconnection.go
+--- a/peerconnection.go
++++ b/peerconnection.go
+@@ -1401,17 +1401,25 @@
+ 		go func(track *TrackRemote) {
+ 			b := make([]byte, pc.api.settingEngine.getReceiveMTU())
+ 			n, _, err := track.peek(b)
++			if err == nil {
++				err = track.checkAndUpdateTrack(b[:n])
++			}
++			if errors.Is(err, ErrCodecNotFound) {
++				// Chromium counts every packet on the transport in transport-wide
++				// congestion control feedback, including packets with no codec here
++				// such as an SFU's padding-only probes, so keep reading them.
++				pc.log.Debugf("Reading SSRC %d for transport-wide feedback only (%s)", track.SSRC(), err)
++				for {
++					if _, _, err = receiver.readRTP(b, track); err != nil {
++						return
++					}
++				}
++			}
+ 			if err != nil {
+ 				pc.log.Warnf("Could not determine PayloadType for SSRC %d (%s)", track.SSRC(), err)
+ 
+ 				return
+ 			}
+-
+-			if err = track.checkAndUpdateTrack(b[:n]); err != nil {
+-				pc.log.Warnf("Failed to set codec settings for track SSRC %d (%s)", track.SSRC(), err)
+-
+-				return
+-			}
+ 
+ 			pc.onTrack(track, receiver)
+ 		}(track)
