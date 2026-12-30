@@ -479,15 +479,23 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 	if ticksPerMs == 0 {
 		ticksPerMs = 90
 	}
-	var large *rtp.Packet
+	var large recentPacket
+	padsWithRTX := info.SSRCRetransmission != 0 && extID != 0
 	var lastMediaTimestamp uint32
 	var lastMediaTime time.Time
 	var write interceptor.RTPWriterFunc
 	write = func(header *rtp.Header, payload []byte, attrs interceptor.Attributes) (int, error) {
-		copy := header.Clone()
-		header = &copy
+		// Set the transport-wide sequence number on a copy, since the caller may
+		// reuse its header. Extension payloads are shared until Write returns.
+		h := sendHeaders.Get().(*sendHeader)
+		defer sendHeaders.Put(h)
+		h.extensions = append(h.extensions[:0], header.Extensions...)
+		h.header = *header
+		h.header.Extensions = h.extensions
+		header = &h.header
 		if extID != 0 {
-			if err := header.SetExtension(extID, []byte{0, 0}); err != nil {
+			h.transportCC = [2]byte{}
+			if err := header.SetExtension(extID, h.transportCC[:]); err != nil {
 				return 0, err
 			}
 		}
@@ -572,7 +580,7 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 			e.mu.Unlock()
 			return 0, errors.New("bandwidth estimator closed")
 		}
-		now := e.now()
+		var now time.Time
 		for {
 			now = e.now()
 			// Chromium defaults to 1.1 pacing for video with send-side TWCC.
@@ -642,13 +650,16 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 		if media {
 			mediaHistory[int(header.SequenceNumber)%len(mediaHistory)] = mediaPacket{sequence: header.SequenceNumber, timestamp: header.Timestamp, valid: true}
 			// Chromium's kRecentLargePacket: replace when not 100 bytes smaller, or older than 2^13 packets.
-			replace := large == nil || len(payload)+100 > len(large.Payload)
-			if !replace {
-				d := header.SequenceNumber - (large.SequenceNumber + 1<<13)
-				replace = d != 0 && d < 0x8000
-			}
-			if replace {
-				large = &rtp.Packet{Header: header.Clone(), Payload: append([]byte(nil), payload...)}
+			// Only padding reads it, and only a stream with RTX pads.
+			if padsWithRTX {
+				replace := !large.valid || len(payload)+100 > len(large.payload)
+				if !replace {
+					d := header.SequenceNumber - (large.sequenceNumber + 1<<13)
+					replace = d != 0 && d < 0x8000
+				}
+				if replace {
+					large.set(header, payload)
+				}
 			}
 		}
 		if extID != 0 {
@@ -670,15 +681,15 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 		}
 		return n, err
 	}
-	if info.SSRCRetransmission != 0 && extID != 0 {
+	if padsWithRTX {
 		e.mu.Lock()
 		e.pad = func(bytes int, cluster int32) int {
 			e.mu.Lock()
-			if large == nil {
+			if !large.valid {
 				e.mu.Unlock()
 				return 0
 			}
-			packets := paddingPackets(large, stream, bytes, e.cfg.Padding)
+			packets := paddingPackets(large.packet(), stream, bytes, e.cfg.Padding)
 			e.mu.Unlock()
 			sent := 0
 			for _, p := range packets {
@@ -696,6 +707,45 @@ func (e *BandwidthEstimator) AddStream(info *interceptor.StreamInfo, writer inte
 		}
 	}
 	return write
+}
+
+type sendHeader struct {
+	header      rtp.Header
+	extensions  []rtp.Extension
+	transportCC [2]byte
+}
+
+var sendHeaders = sync.Pool{New: func() any { return new(sendHeader) }}
+
+// recentPacket is Chromium's kRecentLargePacket: the last large media packet,
+// stored as its marshaled header and payload in reused buffers.
+type recentPacket struct {
+	valid           bool
+	sequenceNumber  uint16
+	header, payload []byte
+	paddingSize     byte
+	payloadOffset   int
+}
+
+func (r *recentPacket) set(h *rtp.Header, payload []byte) {
+	n := h.MarshalSize()
+	r.header = slices.Grow(r.header[:0], n)[:n]
+	if _, err := h.MarshalTo(r.header); err != nil {
+		r.valid = false
+		return
+	}
+	r.valid, r.sequenceNumber, r.paddingSize, r.payloadOffset = true, h.SequenceNumber, h.PaddingSize, h.PayloadOffset
+	r.payload = append(r.payload[:0], payload...)
+}
+
+// packet unmarshals the stored header and payload.
+func (r *recentPacket) packet() *rtp.Packet {
+	p := &rtp.Packet{Payload: r.payload}
+	if _, err := p.Header.Unmarshal(r.header); err != nil {
+		return &rtp.Packet{}
+	}
+	p.Header.PaddingSize, p.Header.PayloadOffset = r.paddingSize, r.payloadOffset
+	return p
 }
 
 type paddingStream struct {

@@ -262,7 +262,11 @@ type lossObservation struct {
 	size               int64
 	lostSize           int64
 	id                 int
+	// kiloBytes of size, lostSize and size-lostSize, for the solver.
+	sizeKB, lostKB, receivedKB float64
 }
+
+var negativeZero = math.Copysign(0, -1)
 
 type lossPaddingInfo struct {
 	paddingRate      int64
@@ -284,6 +288,7 @@ type lossBasedBweV2 struct {
 	observations                      []lossObservation
 	partialPackets                    int
 	partialLost                       map[int64]int64
+	partialLostMin, partialLostMax    int64 // bounds of partialLost's keys
 	partialSize                       int64
 	lastSendTimeMostRecentObservation int64
 	lastTimeEstimateReduced           int64
@@ -405,7 +410,12 @@ func (l *lossBasedBweV2) updateBandwidthEstimate(packets []lossPacketResult, del
 
 	best := l.currentBestEstimate
 	objectiveMax := -math.MaxFloat64
-	for _, candidate := range l.getCandidates(inALR) {
+	candidates := l.getCandidates(inALR)
+	for i, candidate := range candidates {
+		// A duplicate candidate cannot beat the earlier one.
+		if slices.Contains(candidates[:i], candidate) {
+			continue
+		}
 		l.newtonsMethodUpdate(&candidate)
 		objective := l.objective(candidate)
 		if objective > objectiveMax || (objective == objectiveMax && candidate.lossLimitedBandwidth > best.lossLimitedBandwidth) {
@@ -636,20 +646,33 @@ func kiloBytes(bytes int64) float64 {
 	return float64(bytes) / 1000.0
 }
 
+// derivatives and objective are LossBasedBweV2's GetDerivatives and
+// GetObjective. Zero-count terms are skipped, logarithms and squares are reused
+// across observations with the same loss probability, and x*x replaces
+// math.Pow(x, 2). Results are bit-identical to the direct computation.
 func (l *lossBasedBweV2) derivatives(c channelParameters) (first, second float64) {
-	for _, o := range l.observations {
+	byteLoss := l.cfg.useByteLossRate
+	lastP, pp, qq := math.NaN(), 0.0, 0.0
+	for i := range l.observations {
+		o := &l.observations[i]
 		if o.id == -1 {
 			continue
 		}
 		p := lossProbability(c.inherentLoss, c.lossLimitedBandwidth, o.sendingRate)
-		w := l.temporalWeights[(l.numObservations-1)-o.id]
-		if l.cfg.useByteLossRate {
-			first += w * ((kiloBytes(o.lostSize) / p) - (kiloBytes(o.size-o.lostSize) / (1.0 - p)))
-			second -= w * ((kiloBytes(o.lostSize) / math.Pow(p, 2)) + (kiloBytes(o.size-o.lostSize) / math.Pow(1.0-p, 2)))
-		} else {
-			first += w * ((float64(o.numLostPackets) / p) - (float64(o.numReceivedPackets) / (1.0 - p)))
-			second -= w * ((float64(o.numLostPackets) / math.Pow(p, 2)) + (float64(o.numReceivedPackets) / math.Pow(1.0-p, 2)))
+		if p != lastP {
+			lastP, pp, qq = p, p*p, (1.0-p)*(1.0-p)
 		}
+		w := l.temporalWeights[(l.numObservations-1)-o.id]
+		lost, received := float64(o.numLostPackets), float64(o.numReceivedPackets)
+		if byteLoss {
+			lost, received = o.lostKB, o.receivedKB
+		}
+		lostFirst, lostSecond := 0.0, 0.0
+		if lost != 0 {
+			lostFirst, lostSecond = lost/p, lost/pp
+		}
+		first += w * (lostFirst - (received / (1.0 - p)))
+		second -= w * (lostSecond + (received / qq))
 	}
 	if second >= 0.0 {
 		second = -1.0e-6
@@ -685,19 +708,28 @@ func (l *lossBasedBweV2) highBandwidthBias(bandwidth int64) float64 {
 func (l *lossBasedBweV2) objective(c channelParameters) float64 {
 	objective := 0.0
 	bias := l.highBandwidthBias(c.lossLimitedBandwidth)
-	for _, o := range l.observations {
+	byteLoss := l.cfg.useByteLossRate
+	lastP, logP, logQ := math.NaN(), 0.0, 0.0
+	for i := range l.observations {
+		o := &l.observations[i]
 		if o.id == -1 {
 			continue
 		}
 		p := lossProbability(c.inherentLoss, c.lossLimitedBandwidth, o.sendingRate)
-		w := l.temporalWeights[(l.numObservations-1)-o.id]
-		if l.cfg.useByteLossRate {
-			objective += w * ((kiloBytes(o.lostSize) * math.Log(p)) + (kiloBytes(o.size-o.lostSize) * math.Log(1.0-p)))
-			objective += w * bias * kiloBytes(o.size)
-		} else {
-			objective += w * ((float64(o.numLostPackets) * math.Log(p)) + (float64(o.numReceivedPackets) * math.Log(1.0-p)))
-			objective += w * bias * float64(o.numPackets)
+		if p != lastP {
+			lastP, logP, logQ = p, math.Log(p), math.Log(1.0-p)
 		}
+		w := l.temporalWeights[(l.numObservations-1)-o.id]
+		lost, received, total := float64(o.numLostPackets), float64(o.numReceivedPackets), float64(o.numPackets)
+		if byteLoss {
+			lost, received, total = o.lostKB, o.receivedKB, o.sizeKB
+		}
+		lostTerm := negativeZero // 0 * log(p), as log(p) < 0
+		if lost != 0 {
+			lostTerm = lost * logP
+		}
+		objective += w * (lostTerm + (received * logQ))
+		objective += w * bias * total
 	}
 	return objective
 }
@@ -762,8 +794,15 @@ func (l *lossBasedBweV2) pushBackObservation(packets []lossPacketResult) bool {
 	lastSendTime, firstSendTime := int64(minusInfinity), int64(plusInfinity)
 	for _, p := range packets {
 		if p.received {
-			delete(l.partialLost, p.sequence)
+			// Only a packet reported lost earlier can be in the map.
+			if len(l.partialLost) != 0 && p.sequence >= l.partialLostMin && p.sequence <= l.partialLostMax {
+				delete(l.partialLost, p.sequence)
+			}
 		} else if _, ok := l.partialLost[p.sequence]; !ok {
+			if len(l.partialLost) == 0 {
+				l.partialLostMin, l.partialLostMax = p.sequence, p.sequence
+			}
+			l.partialLostMin, l.partialLostMax = min(l.partialLostMin, p.sequence), max(l.partialLostMax, p.sequence)
 			l.partialLost[p.sequence] = p.size
 		}
 		l.partialSize += p.size
@@ -789,6 +828,7 @@ func (l *lossBasedBweV2) pushBackObservation(packets []lossPacketResult) bool {
 	for _, size := range l.partialLost {
 		o.lostSize += size
 	}
+	o.sizeKB, o.lostKB, o.receivedKB = kiloBytes(o.size), kiloBytes(o.lostSize), kiloBytes(o.size-o.lostSize)
 	o.id = l.numObservations
 	l.numObservations++
 	l.observations[o.id%l.cfg.observationWindowSize] = o
